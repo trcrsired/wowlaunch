@@ -132,6 +132,7 @@ static volatile int g_sig_ready = 0;
 static volatile int g_sig_hit = 0;
 static volatile unsigned long g_sig_count = 0;
 static int g_sig_all = 0;
+static int g_sig_now = 0;
 static int g_sig_budget = 200;
 static volatile unsigned long g_sig_dumped = 0;
 static volatile unsigned long g_sig_patched = 0;
@@ -702,6 +703,11 @@ static void sig_sample(int sig, siginfo_t *si, void *vp)
                 raw_write_all(ofd, rh, sizeof rh);
                 raw_write_all(ofd, b, (size_t)rr);
             }
+            if (uc->uc_mcontext.fpregs) {
+                unsigned char xmm[256];
+                memcpy(xmm, (unsigned char *)uc->uc_mcontext.fpregs + 0xA0, sizeof xmm);
+                raw_write_all(ofd, xmm, sizeof xmm);
+            }
         }
         if (memfd >= 0) syscall(SYS_close, memfd);
         if (ofd >= 0) syscall(SYS_close, ofd);
@@ -777,6 +783,11 @@ static void sig_sample(int sig, siginfo_t *si, void *vp)
             uint64_t rh[2] = { a, (uint64_t)rr };
             raw_write_all(ofd, rh, sizeof rh);
             raw_write_all(ofd, b, (size_t)rr);
+        }
+        if (uc->uc_mcontext.fpregs) {
+            unsigned char xmm[256];
+            memcpy(xmm, (unsigned char *)uc->uc_mcontext.fpregs + 0xA0, sizeof xmm);
+            raw_write_all(ofd, xmm, sizeof xmm);
         }
     }
     syscall(SYS_close, memfd);
@@ -854,7 +865,7 @@ static void start_sig(void)
     if (!g_sig_on || g_sig_started) return;
     g_sig_started = 1;
     snprintf(g_sig_path, sizeof g_sig_path, "%s/sigstack.bin", g_out);
-    g_sig_signal = SIGPROF;
+    g_sig_signal = g_sig_now ? SIGUSR1 : SIGPROF;
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = sig_sample;
@@ -1681,6 +1692,8 @@ static void init(void)
     if (sg) g_sig_on = atoi(sg);
     const char *sa2 = getenv("AUTHD_SIGALL");
     if (sa2) g_sig_all = atoi(sa2);
+    const char *sn = getenv("AUTHD_SIG_NOW");
+    if (sn) g_sig_now = atoi(sn);
     const char *sb = getenv("AUTHD_SIGBUDGET");
     if (sb) g_sig_budget = atoi(sb);
     const char *mf = getenv("AUTHD_MODFIRST");
@@ -1780,6 +1793,7 @@ static void init(void)
         if (kd) g_keep_digest = atoi(kd);
     }
     syscall(SYS_mkdirat, AT_FDCWD, g_out, 0755);
+    if (g_sig_now) start_sig();
     start_stackkey();
 
     r_send = dlsym(RTLD_NEXT, "send");
