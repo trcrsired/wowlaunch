@@ -125,17 +125,23 @@ can be closed (or never started) once the token exists.
 - starts `Wow.exe` (or the temporary `WowCN.exe` alias) with
   `CreateProcessW`.
 
-So there are two ways to use it:
+So there are three ways to use it:
 
 - **Existing Battle.net session/token:** launch Battle.net once (or use the
   token it already left in the registry), close it, then run `wowlaunch`. The
   client authenticates with the stored token.
+- **Website token (no Battle.net app):** log in on the official CN Battle.net
+  web page with `externalChallenge=login&app=WoW`, copy the `CN-...` token from
+  the redirect, and store it in `WEB_TOKEN` with
+  [`tools/set_token.ps1`](tools/set_token.ps1). This is the same token the app
+  stores; no app or region switch is needed. Full steps:
+  [`docs/WEB_TOKEN.md`](docs/WEB_TOKEN.md).
 - **In-game login:** run `wowlaunch --no-launcher-login` (or simply have no
   `WEB_TOKEN` in the registry) and type the account credentials into the
   client's own login form.
 
-The desktop app is still the official installer/updater and the easiest way to
-refresh the token. It is not required to be running while you play.
+The desktop app is still the official installer/updater and one way to refresh
+the token. It is not required to be running while you play.
 
 `wowlaunch --check` reports whether it found a token (`token present` /
 `token absent`) and which launch mode it will use.
@@ -427,9 +433,10 @@ Or use `./build.sh` (see the script for the environment variables).
 ```text
 src/main.cc          launcher
 docs/PROTOCOL.md     world-auth protocol, keys, offsets, mechanism
+docs/WEB_TOKEN.md    get a token from the official web login, without the app
 docs/REPORTING.md    what to send Blizzard if an account is actioned
 docs/TOOLS.md        diagnostic tools and how they were used
-tools/               Wine-side probes and reference implementations
+tools/               Wine-side probes, token helper, reference implementations
 ```
 
 ## Diagnostics
