@@ -9,21 +9,24 @@ paste it into chat, and do not put it in a screenshot.
 
 ## Fast path: `wowtoken.exe`
 
-Build or download `wowtoken.exe` next to `wowlaunch.exe`, then run:
+Build or download `wowtoken.exe` next to `wowlaunch.exe`, then run it for the
+region you want. The tool defaults to **US**; this project usually needs CN:
 
 ```bat
-wowtoken.exe
+wowtoken.exe --region CN
 ```
 
 It does the whole dance:
 
-1. opens the official CN login page in your default browser:
+1. opens the official login page for the selected region in your default
+   browser (the example below is CN):
 
    ```text
    https://account.battlenet.com.cn/login/zh/?externalChallenge=login&app=WoW
    ```
 
-2. waits for a valid `CN-<hex>-<accountid>` token to appear on the clipboard;
+2. waits for a valid `<REGION>-<hex>-<accountid>` token on the clipboard
+   (`CN-...` for CN, `US-...` for US);
 3. protects it with Windows DPAPI (CurrentUser + Battle.net's entropy);
 4. writes `WEB_TOKEN` and `REGION` to
    `HKCU\Software\Blizzard Entertainment\Battle.net\Launch Options\WoW`;
@@ -40,7 +43,7 @@ Useful options:
 
 ```text
 --product NAME     WoW (default) or WoWC for Classic
---region NAME      CN (default), US, EU, KR, TW
+--region NAME      US (default), EU, KR, TW, CN
 --game-account N   set GAME_ACCOUNT (e.g. WoW2)
 --locale NAME      set LOCALE / LOCALE_AUDIO
 --token TOKEN      use TOKEN directly (avoid: shell history)
@@ -55,7 +58,13 @@ Useful options:
 If you prefer not to use the clipboard, paste the token with `--stdin`:
 
 ```bat
-wowtoken.exe --stdin
+wowtoken.exe --region CN --stdin
+```
+
+For the US default, omit `--region CN`:
+
+```bat
+wowtoken.exe
 ```
 
 ## What to do in the browser
@@ -108,11 +117,11 @@ fixed 16-byte entropy and writes the result to the `WEB_TOKEN` registry value.
 The included PowerShell script does the same:
 
 ```powershell
-.\tools\set_token.ps1
+.\tools\set_token.ps1 -Region CN
 ```
 
-It prompts for the token (hidden input), DPAPI-protects it with the same entropy,
-and writes:
+The script defaults to US; pass `-Region CN` for China. It prompts for the token
+(hidden input), DPAPI-protects it with the same entropy, and writes:
 
 ```text
 HKCU\Software\Blizzard Entertainment\Battle.net\Launch Options\WoW
@@ -123,9 +132,9 @@ HKCU\Software\Blizzard Entertainment\Battle.net\Launch Options\WoW
 Optional switches:
 
 ```powershell
-.\tools\set_token.ps1 -GameAccount WoW2 -Locale enUS
+.\tools\set_token.ps1 -Region CN -GameAccount WoW2 -Locale enUS
 # Classic:
-.\tools\set_token.ps1 -Product WoWC -GameAccount WoWC1
+.\tools\set_token.ps1 -Region CN -Product WoWC -GameAccount WoWC1
 ```
 
 The script does not send the token anywhere; it only uses it locally.
@@ -153,6 +162,7 @@ If you prefer not to use either helper:
 ```powershell
 $Token   = "CN-0123456789abcdef0123456789abcdef-123456789"  # paste your token
 $Product = "WoW"
+$Region  = "CN"  # or "US"
 $Entropy = [byte[]](0xc8,0x76,0xf4,0xae,0x4c,0x95,0x2e,0xfe,
                     0xf2,0xfa,0x0f,0x54,0x19,0xc0,0x9c,0x43)
 
@@ -165,7 +175,7 @@ $protected = [Security.Cryptography.ProtectedData]::Protect(
 $path = "HKCU:\Software\Blizzard Entertainment\Battle.net\Launch Options\$Product"
 New-Item -Path $path -Force | Out-Null
 Set-ItemProperty -Path $path -Name WEB_TOKEN -Value $protected -Type Binary
-Set-ItemProperty -Path $path -Name REGION     -Value "CN"
+Set-ItemProperty -Path $path -Name REGION     -Value $Region
 ```
 
 ## Why this works

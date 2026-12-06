@@ -36,7 +36,7 @@ using ::fast_io::u8string;
 
 struct options
 {
-	string_view region{"CN"};
+	string_view region{"US"};
 	string_view product{"WoW"};
 	string_view uid{"wow"};
 	string_view exe{"Wow.exe"};
@@ -59,7 +59,7 @@ void usage() throws
 		"Usage: wowlaunch [options] [-- game-args...]\n"
 		"\n"
 		"Options:\n"
-		"  --region NAME       portal value: US, EU, KR, TW, CN (default: CN)\n"
+		"  --region NAME       portal value: US (default), EU, KR, TW, CN\n"
 		"  --product NAME      Battle.net launch-options key (default: WoW)\n"
 		"  --uid NAME          -uid value (default: wow)\n"
 		"  --exe NAME          global client binary (default: Wow.exe)\n"

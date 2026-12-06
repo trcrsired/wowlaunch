@@ -268,7 +268,7 @@ u16string login_url(string_view region, string_view product) throws
 	}
 	else
 	{
-		url = u"https://account.battlenet.com.cn/login/zh/?externalChallenge=login&app=";
+		url = u"https://us.battle.net/login/en/?externalChallenge=login&app=";
 	}
 	url.append(widen(product));
 	return url;
@@ -284,7 +284,7 @@ void usage() throws
 		"Options:\n"
 		"  --product NAME     launch-options key / login app code (default: WoW,\n"
 		"                     use WoWC for Classic)\n"
-		"  --region NAME      CN, US, EU, KR, TW (default: CN)\n"
+		"  --region NAME      US, EU, KR, TW, CN (default: US)\n"
 		"  --game-account N   set GAME_ACCOUNT (e.g. WoW2)\n"
 		"  --locale NAME      set LOCALE and LOCALE_AUDIO\n"
 		"  --token TOKEN      use TOKEN instead of the clipboard (unsafe: shell\n"
@@ -294,7 +294,7 @@ void usage() throws
 		"  --no-clipboard     do not poll the clipboard\n"
 		"  --timeout SECONDS  clipboard timeout (default: 300)\n"
 		"  --print-url        print the login URL and exit\n"
-		"  --launch           start wowlaunch.exe --region NAME --global-on-cn\n"
+		"  --launch           start wowlaunch.exe --region NAME (CN adds --global-on-cn)\n"
 		"  -h, --help         this help\n"
 		"\n"
 		"The token is a credential. Do not share it. The tool clears the\n"
@@ -304,7 +304,7 @@ void usage() throws
 struct options
 {
 	string_view product{"WoW"};
-	string_view region{"CN"};
+	string_view region{"US"};
 	string_view game_account{};
 	string_view locale{};
 	string_view token{};
@@ -320,7 +320,10 @@ bool start_wowlaunch(string_view region) throws
 {
 	u16string args{u"wowlaunch.exe --region "};
 	args.append(widen(region));
-	args.append(u" --global-on-cn");
+	if (region == "CN" || region == "cn")
+	{
+		args.append(u" --global-on-cn");
+	}
 	::fast_io::win32::startupinfow si{};
 	si.cb = sizeof(si);
 	::fast_io::win32::process_information pi{};
@@ -607,10 +610,20 @@ try
 		clear_clipboard(api);
 	}
 
-	::fast_io::io::println(
-		"wowtoken: WEB_TOKEN stored for '", opt.product, "' (region ",
-		opt.region, "). Run: wowlaunch.exe --region ", opt.region,
-		" --global-on-cn");
+	bool const is_cn{opt.region == "CN" || opt.region == "cn"};
+	if (is_cn)
+	{
+		::fast_io::io::println(
+			"wowtoken: WEB_TOKEN stored for '", opt.product, "' (region ",
+			opt.region, "). Run: wowlaunch.exe --region ", opt.region,
+			" --global-on-cn");
+	}
+	else
+	{
+		::fast_io::io::println(
+			"wowtoken: WEB_TOKEN stored for '", opt.product, "' (region ",
+			opt.region, "). Run: wowlaunch.exe --region ", opt.region);
+	}
 
 	if (opt.launch)
 	{

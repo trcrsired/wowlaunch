@@ -1,20 +1,22 @@
-# set_token.ps1 - store a CN Battle.net launcher token without the Battle.net app.
+# set_token.ps1 - store a Battle.net launcher token without the Battle.net app.
 #
 # Usage:
-#   .\tools\set_token.ps1
+#   .\tools\set_token.ps1                      # US (default)
+#   .\tools\set_token.ps1 -Region CN           # China
 #   .\tools\set_token.ps1 -GameAccount WoW2 -Locale enUS
-#   .\tools\set_token.ps1 -Token 'CN-...'   # avoid: shell history
+#   .\tools\set_token.ps1 -Token 'US-...'      # avoid: shell history
 #
 # Get the token from the official login page (private window):
-#   https://account.battlenet.com.cn/login/zh/?externalChallenge=login&app=WoW
-# After login, copy "CN-<hex>-<accountid>" from the ST=... URL.
+#   US: https://us.battle.net/login/en/?externalChallenge=login&app=WoW
+#   CN: https://account.battlenet.com.cn/login/zh/?externalChallenge=login&app=WoW
+# After login, copy "<REGION>-<hex>-<accountid>" from the ST=... URL.
 #
 # The token is a credential. Do not share it or commit it anywhere.
 
 param(
     [string]$Token = "",
     [string]$Product = "WoW",
-    [string]$Region = "CN",
+    [string]$Region = "US",
     [string]$GameAccount = "",
     [string]$Locale = ""
 )
@@ -22,7 +24,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 if ([string]::IsNullOrWhiteSpace($Token)) {
-    $secure = Read-Host -AsSecureString "Paste the CN-... token (input hidden)"
+    $secure = Read-Host -AsSecureString "Paste the <REGION>-... token (input hidden)"
     $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
     try {
         $Token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)

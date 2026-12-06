@@ -79,10 +79,11 @@ packaging decision that the protocol does not require.
 
 1. Put `wowlaunch.exe` in your `_retail_` directory (or pass `--dir`).
 2. Make sure `Wow.exe` (the global client) is there.
-3. Optional: run `wowtoken.exe` once to store a website login token without the
-   Battle.net app (see [`docs/WEB_TOKEN.md`](docs/WEB_TOKEN.md)). If you skip
-   this, `wowlaunch` will use an existing Battle.net token or show the in-game
-   login form.
+3. Optional: run `wowtoken.exe --region CN` once to store a website login
+   token without the Battle.net app (see
+   [`docs/WEB_TOKEN.md`](docs/WEB_TOKEN.md)). The tool defaults to US; pass
+   `--region CN` for China. If you skip this, `wowlaunch` will use an existing
+   Battle.net token or show the in-game login form.
 4. Run:
 
    ```bat
@@ -134,11 +135,12 @@ So there are three ways to use it:
 - **Existing Battle.net session/token:** launch Battle.net once (or use the
   token it already left in the registry), close it, then run `wowlaunch`. The
   client authenticates with the stored token.
-- **Website token (no Battle.net app):** run `wowtoken.exe`. It opens the
-  official CN login page (`externalChallenge=login&app=WoW`), waits for the
-  `CN-...` token on the clipboard, DPAPI-protects it exactly like Battle.net,
-  writes `WEB_TOKEN`/`REGION`, verifies the value, and clears the clipboard.
-  Full steps: [`docs/WEB_TOKEN.md`](docs/WEB_TOKEN.md). The manual
+- **Website token (no Battle.net app):** run `wowtoken.exe --region CN` (the
+  tool defaults to US). It opens the selected official login page
+  (`externalChallenge=login&app=WoW`), waits for the `<REGION>-...` token on the
+  clipboard, DPAPI-protects it exactly like Battle.net, writes
+  `WEB_TOKEN`/`REGION`, verifies the value, and clears the clipboard. Full
+  steps: [`docs/WEB_TOKEN.md`](docs/WEB_TOKEN.md). The manual
   [`tools/set_token.ps1`](tools/set_token.ps1) is still available.
 - **In-game login:** run `wowlaunch --no-launcher-login` (or simply have no
   `WEB_TOKEN` in the registry) and type the account credentials into the
@@ -160,7 +162,7 @@ not patch anything.
 ```text
 wowlaunch --region NAME [options]
 
---region NAME        portal value: US, EU, KR, TW, CN (default: CN)
+--region NAME        portal value: US (default), EU, KR, TW, CN
 --product NAME       Battle.net launch-options key (default: WoW)
 --uid NAME           -uid value (default: wow)
 --exe NAME           global client binary (default: Wow.exe)
