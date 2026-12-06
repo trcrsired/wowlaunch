@@ -1,0 +1,946 @@
+// wowlaunch - World of Warcraft region launcher.
+//
+// https://github.com/trcrsired/wowlaunch
+//
+// One game directory, shared Data/WTF, two client binaries:
+//   Wow.exe    - the global client (US/EU/KR/TW/CN/...)
+//   WowCN.exe  - the China Release client (optional; CN also works with the
+//                global client via --global-on-cn)
+//
+// The launcher picks the binary for the requested region, appends the portal
+// CVar, and starts the game directly. If Battle.net has left a WEB_TOKEN in
+// HKCU\Software\Blizzard Entertainment\Battle.net\Launch Options\<product>,
+// launcher login is used; otherwise the in-game login form is shown.
+//
+// --global-on-cn starts the global x64 client under the name WowCN.exe (a
+// temporary hardlink), patches the initialized product type in memory, and
+// substitutes the CN per-build world-auth key on the client's auth thread.
+// The CN world server then accepts Enter World with the global client.
+//
+// Windows-only (x86_64 and ARM64).
+
+#include <fast_io.h>
+#include <fast_io_device.h>
+#include <fast_io_dsal/string.h>
+#include <fast_io_dsal/string_view.h>
+#include <fast_io_hosted/process/process/arg_env.h>
+#include <fast_io_hosted/platforms/win32/api/apis.h>
+#include <fast_io_hosted/platforms/nt/nt_api.h>
+
+namespace
+{
+
+using ::fast_io::string_view;
+using ::fast_io::u16string;
+using ::fast_io::u8string;
+
+struct options
+{
+	string_view region{"CN"};
+	string_view product{"WoW"};
+	string_view uid{"wow"};
+	string_view exe{"Wow.exe"};
+	string_view cn_exe{"WowCN.exe"};
+	string_view dir{};
+	bool launcher_login{};
+	bool launcher_login_set{};
+	bool no_wait{};
+	bool dry_run{};
+	bool check{};
+	bool global_on_cn{};
+	int extra_index{};
+};
+
+void usage() throws
+{
+	::fast_io::io::perrln(
+		"wowlaunch - launch World of Warcraft with a chosen region, without Battle.net\n"
+		"\n"
+		"Usage: wowlaunch [options] [-- game-args...]\n"
+		"\n"
+		"Options:\n"
+		"  --region NAME       portal value: US, EU, KR, TW, CN (default: CN)\n"
+		"  --product NAME      Battle.net launch-options key (default: WoW)\n"
+		"  --uid NAME          -uid value (default: wow)\n"
+		"  --exe NAME          global client binary (default: Wow.exe)\n"
+		"  --cn-exe NAME       CN client binary (default: WowCN.exe)\n"
+		"  --global-on-cn      use the global client on CN (patches product type\n"
+		"                      and substitutes the CN world-auth build key)\n"
+		"  --dir PATH          client directory (default: current directory)\n"
+		"  --launcher-login    pass -launcherlogin\n"
+		"  --no-launcher-login do not pass -launcherlogin\n"
+		"  --check             print the selected client/token state and exit\n"
+		"  --no-wait           do not wait for the game to exit\n"
+		"  --dry-run           print what would be done and exit\n"
+		"  -h, --help          this help\n"
+		"\n"
+		"For CN, either place the China Release Wow.exe next to the global one as\n"
+		"WowCN.exe, or use --global-on-cn with the global client (Wow.exe). The\n"
+		"launcher then starts the global binary as WowCN.exe for the run, patches\n"
+		"the product type, replaces the per-build world-auth key on the auth\n"
+		"thread, and restores any real WowCN.exe afterwards. Non-CN regions use\n"
+		"the global client binary directly.\n");
+}
+
+u16string widen(string_view s) throws
+{
+	return ::fast_io::basic_general_concat<false, char16_t, u16string>(::fast_io::mnp::code_cvt(s));
+}
+
+u16string registry_path(string_view product) throws
+{
+	return ::fast_io::basic_general_concat<false, char16_t, u16string>(
+		u"Software\\Blizzard Entertainment\\Battle.net\\Launch Options\\",
+		::fast_io::mnp::code_cvt(product));
+}
+
+bool registry_has_web_token(string_view product) throws
+{
+	u16string const path{registry_path(product)};
+	::std::size_t key{};
+	if (::fast_io::win32::RegOpenKeyW(0x80000001u /* HKEY_CURRENT_USER */, path.c_str(), __builtin_addressof(key)) != 0)
+	{
+		return false;
+	}
+
+	::std::uint_least32_t type{};
+	::std::uint_least32_t size{};
+	auto const result{::fast_io::win32::RegQueryValueExW(
+		key, u"WEB_TOKEN", nullptr, __builtin_addressof(type), nullptr, __builtin_addressof(size))};
+	::fast_io::win32::RegCloseKey(key);
+	return (result == 0 || result == 234 /* ERROR_MORE_DATA */) && size != 0;
+}
+
+bool is_cn(string_view region) noexcept
+{
+	return region == "CN" || region == "cn";
+}
+
+bool has_path_separator(string_view name) noexcept
+{
+	for (::std::size_t i{}; i != name.size(); ++i)
+	{
+		if (name[i] == '\\' || name[i] == '/' || name[i] == ':')
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+string_view path_basename(string_view path) noexcept
+{
+	::std::size_t start{};
+	for (::std::size_t i{}; i != path.size(); ++i)
+	{
+		if (path[i] == '\\' || path[i] == '/')
+		{
+			start = i + 1;
+		}
+	}
+	return string_view{path.data() + start, path.size() - start};
+}
+
+bool same_name(string_view a, string_view b) noexcept
+{
+	if (a.size() != b.size())
+	{
+		return false;
+	}
+	for (::std::size_t i{}; i != a.size(); ++i)
+	{
+		char x{a[i]}, y{b[i]};
+		if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+		if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+		if (x != y)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool file_exists(string_view dir, string_view name) throws
+{
+	u16string path;
+	if (!dir.is_empty())
+	{
+		path = widen(dir);
+		path.push_back(u'\\');
+	}
+	path.append(widen(name));
+	return ::fast_io::win32::GetFileAttributesW(path.c_str()) != 0xFFFFFFFFu;
+}
+
+u16string join_path(string_view dir, string_view name) throws
+{
+	u16string path;
+	if (!dir.is_empty())
+	{
+		path = widen(dir);
+		path.push_back(u'\\');
+	}
+	path.append(widen(name));
+	return path;
+}
+
+bool path_exists(u16string const &path) noexcept
+{
+	return ::fast_io::win32::GetFileAttributesW(path.c_str()) != 0xFFFFFFFFu;
+}
+
+using create_hardlink_type = int (*)(char16_t const *, char16_t const *, void *) noexcept;
+
+u8string directory_path(string_view dir) throws;
+
+// The global client has to be started under the name "WowCN.exe": Battle.net
+// keys the realm/world-auth variant to the program name, not to the ClientInfo
+// product type.  A hardlink keeps the real CN binary (if any) out of the way
+// for the run and restores it afterwards; a marker file lets the next run
+// recover if the launcher is killed while the link is in place.
+struct cn_alias
+{
+	u16string target{};
+	u16string backup{};
+	u16string marker{};
+	bool moved_real{};
+	bool active{};
+};
+
+cn_alias make_cn_alias(string_view dir, string_view global_exe, string_view cn_name) throws
+{
+	cn_alias alias;
+	alias.target = join_path(dir, cn_name);
+	alias.backup = join_path(dir, "WowCN.exe.wowlaunch-real");
+	alias.marker = join_path(dir, "WowCN.exe.wowlaunch-link");
+
+	// Recover from a previous interrupted run before touching anything.
+	if (path_exists(alias.marker))
+	{
+		::fast_io::win32::DeleteFileW(alias.target.c_str());
+		if (path_exists(alias.backup))
+		{
+			::fast_io::win32::MoveFileW(alias.backup.c_str(), alias.target.c_str());
+		}
+		::fast_io::win32::DeleteFileW(alias.marker.c_str());
+	}
+
+	if (path_exists(alias.target))
+	{
+		if (!::fast_io::win32::MoveFileW(alias.target.c_str(), alias.backup.c_str()))
+		{
+			::fast_io::io::perrln(
+				"wowlaunch: cannot move the existing ", cn_name,
+				" aside (GetLastError=", ::fast_io::win32::GetLastError(),
+				"); use --exe WowCN.exe with the global client as WowCN.exe instead.");
+			return alias;
+		}
+		alias.moved_real = true;
+	}
+
+	u16string const source{has_path_separator(global_exe) ? widen(global_exe) : join_path(dir, global_exe)};
+	bool linked{};
+	if (void *const kernel32{::fast_io::win32::GetModuleHandleW(u"kernel32.dll")}; kernel32 != nullptr)
+	{
+		auto const create_hardlink{reinterpret_cast<create_hardlink_type>(
+			::fast_io::win32::GetProcAddress(kernel32, "CreateHardLinkW"))};
+		if (create_hardlink != nullptr)
+		{
+			linked = create_hardlink(alias.target.c_str(), source.c_str(), nullptr) != 0;
+		}
+	}
+	if (!linked)
+	{
+		linked = ::fast_io::win32::CopyFileW(source.c_str(), alias.target.c_str(), 0) != 0;
+	}
+	if (!linked)
+	{
+		::fast_io::io::perrln("wowlaunch: cannot create ", cn_name, " from ", global_exe,
+							  " (GetLastError=", ::fast_io::win32::GetLastError(), ")");
+		if (alias.moved_real)
+		{
+			::fast_io::win32::MoveFileW(alias.backup.c_str(), alias.target.c_str());
+			alias.moved_real = false;
+		}
+		return alias;
+	}
+
+	{
+		::fast_io::u8string const dir_path{directory_path(dir)};
+		::fast_io::dir_file directory(dir_path);
+		::fast_io::obuf_file marker_file(::fast_io::at(directory), u8"WowCN.exe.wowlaunch-link");
+		::fast_io::io::print(marker_file, "wowlaunch\n");
+	}
+	alias.active = true;
+	return alias;
+}
+
+void release_cn_alias(cn_alias &alias) throws
+{
+	if (!alias.active)
+	{
+		return;
+	}
+	::fast_io::win32::DeleteFileW(alias.target.c_str());
+	::fast_io::win32::DeleteFileW(alias.marker.c_str());
+	if (alias.moved_real)
+	{
+		if (!::fast_io::win32::MoveFileW(alias.backup.c_str(), alias.target.c_str()))
+		{
+			::fast_io::io::perrln(
+				"wowlaunch: could not restore the original WowCN.exe from ",
+				"WowCN.exe.wowlaunch-real (GetLastError=", ::fast_io::win32::GetLastError(), ")");
+		}
+	}
+	alias.active = false;
+}
+
+u8string directory_path(string_view dir) throws
+{
+	if (dir.is_empty())
+	{
+		return u8string{u8"."};
+	}
+	return ::fast_io::basic_general_concat<false, char8_t, u8string>(::fast_io::mnp::code_cvt(dir));
+}
+
+// The per-build world-auth keys for retail build 12.1.7.71263.  The global x64
+// client has the global key built in; the China Release client has the CN key.
+// The client copies its 16-byte key onto the stack of the world-auth thread
+// just before computing the auth proof, where it stays put while the expensive
+// SRP proof is computed.  Replacing that stack copy with the CN key makes the
+// global client produce the CN proof itself, without touching the game code.
+constexpr ::std::uint_least8_t global_build_key[16]{
+	0x74, 0x9c, 0xe9, 0xa4, 0xec, 0x5a, 0x7f, 0x39,
+	0x9b, 0x89, 0xfc, 0x03, 0xd5, 0x35, 0x81, 0xca};
+constexpr ::std::uint_least8_t china_build_key[16]{
+	0x2b, 0xb9, 0xdf, 0xae, 0x49, 0xda, 0x46, 0x55,
+	0x08, 0x75, 0x76, 0xb0, 0x6f, 0x68, 0xeb, 0x91};
+
+using nt_get_next_thread_type = ::std::uint_least32_t (*)(
+	void *, void *, ::std::uint_least32_t, ::std::uint_least32_t,
+	::std::uint_least32_t, void **) noexcept;
+
+struct thread_entry32
+{
+	::std::uint_least32_t dwSize{};
+	::std::uint_least32_t cntUsage{};
+	::std::uint_least32_t th32ThreadID{};
+	::std::uint_least32_t th32OwnerProcessID{};
+	::std::int_least32_t tpBasePri{};
+	::std::int_least32_t tpDeltaPri{};
+	::std::uint_least32_t dwFlags{};
+};
+
+using create_snapshot_type = void *(*)(::std::uint_least32_t, ::std::uint_least32_t) noexcept;
+using thread_walk_type = int (*)(void *, void *) noexcept;
+using open_thread_type = void *(*)(::std::uint_least32_t, int, ::std::uint_least32_t) noexcept;
+
+struct stack_range
+{
+	::std::uint_least64_t limit{};
+	::std::uint_least64_t base{};
+};
+
+struct key_patch_state
+{
+	void *process{};
+	::std::uint_least32_t process_id{};
+	nt_get_next_thread_type next_thread{};
+	create_snapshot_type create_snapshot{};
+	thread_walk_type thread_first{};
+	thread_walk_type thread_next{};
+	open_thread_type open_thread{};
+	::std::uint_least32_t thread_access{};
+	volatile int stop{};
+	volatile unsigned long patched{};
+	volatile ::std::uint_least32_t stack_count{};
+	stack_range stacks[4096]{};
+};
+
+// Rebuild the shared list of thread-stack ranges.  Writing all entries before
+// publishing the new count keeps readers from seeing a partially updated list.
+void refresh_stack_list(key_patch_state &state) noexcept
+{
+	if (state.next_thread == nullptr && state.create_snapshot == nullptr)
+	{
+		return;
+	}
+	stack_range local[4096];
+	::std::uint_least32_t count{};
+
+	auto add_thread = [&](void *thread) noexcept {
+		::fast_io::win32::nt::thread_basic_information info{};
+		::std::uint_least32_t returned{};
+		auto const query{::fast_io::win32::nt::NtQueryInformationThread(
+			thread, ::fast_io::win32::nt::thread_information_class::ThreadBasicInformation,
+			__builtin_addressof(info), static_cast<::std::uint_least32_t>(sizeof(info)),
+			__builtin_addressof(returned))};
+		if (query != 0 || info.TebBaseAddress == nullptr)
+		{
+			return;
+		}
+		::std::uint_least64_t base{};
+		::std::uint_least64_t limit{};
+		::std::size_t transferred{};
+		if (::fast_io::win32::nt::NtReadVirtualMemory(
+				state.process, static_cast<char *>(info.TebBaseAddress) + 0x08,
+				__builtin_addressof(base), sizeof(base), __builtin_addressof(transferred)) != 0 ||
+			::fast_io::win32::nt::NtReadVirtualMemory(
+				state.process, static_cast<char *>(info.TebBaseAddress) + 0x10,
+				__builtin_addressof(limit), sizeof(limit), __builtin_addressof(transferred)) != 0)
+		{
+			return;
+		}
+		if (base <= limit || base - limit > (64ull << 20) || count >= 4096)
+		{
+			return;
+		}
+		local[count].limit = limit;
+		local[count].base = base;
+		++count;
+	};
+
+	if (state.create_snapshot != nullptr && state.thread_first != nullptr &&
+		state.thread_next != nullptr && state.open_thread != nullptr)
+	{
+		auto walk_snapshot = [&](bool filter) noexcept {
+			void *snapshot{state.create_snapshot(0x00000004u /* TH32CS_SNAPTHREAD */, 0)};
+			if (snapshot == nullptr)
+			{
+				return;
+			}
+			::fast_io::win32_file const snapshot_guard{snapshot};
+			thread_entry32 entry{};
+			entry.dwSize = static_cast<::std::uint_least32_t>(sizeof(entry));
+			for (int ok{state.thread_first(snapshot, __builtin_addressof(entry))}; ok != 0;
+				 ok = state.thread_next(snapshot, __builtin_addressof(entry)))
+			{
+				if (filter && entry.th32OwnerProcessID != state.process_id)
+				{
+					continue;
+				}
+				void *thread{state.open_thread(0x0040u /* THREAD_QUERY_INFORMATION */, 0,
+											   entry.th32ThreadID)};
+				if (thread == nullptr)
+				{
+					thread = state.open_thread(0x0800u /* THREAD_QUERY_LIMITED_INFORMATION */, 0,
+											   entry.th32ThreadID);
+				}
+				if (thread != nullptr)
+				{
+					::fast_io::win32_file const guard{thread};
+					add_thread(thread);
+				}
+			}
+		};
+		// The process-ID filter is fast on native Windows.  Wine's Toolhelp
+		// owner mapping is unreliable, so fall back to trying every thread
+		// (foreign threads fail the TEB read and are skipped).
+		walk_snapshot(true);
+		if (count < 4)
+		{
+			count = 0;
+			walk_snapshot(false);
+		}
+	}
+	else
+	{
+		void *thread{};
+		for (;;)
+		{
+			void *next{};
+			auto const status{state.next_thread(state.process, thread, state.thread_access, 0, 0,
+												 __builtin_addressof(next))};
+			if (thread != nullptr)
+			{
+				::fast_io::win32::CloseHandle(thread);
+			}
+			if (status != 0 || next == nullptr)
+			{
+				break;
+			}
+			thread = next;
+			add_thread(thread);
+		}
+	}
+	for (::std::uint_least32_t i{}; i != count; ++i)
+	{
+		state.stacks[i] = local[i];
+	}
+	if (count != 0)
+	{
+		state.stack_count = count;
+	}
+}
+
+// Scan the top of one stack for the global build key and overwrite every copy
+// with the CN key.  The client keeps its per-build key in a stack slot near the
+// top of the world-auth thread's stack while it computes the proof.
+void patch_key_in_stack(key_patch_state &state, stack_range const &range) noexcept
+{
+	auto const nt_read{::fast_io::win32::nt::NtReadVirtualMemory};
+	auto const nt_write{::fast_io::win32::nt::NtWriteVirtualMemory};
+
+	constexpr ::std::size_t chunk{16 * 1024};
+	unsigned char buffer[chunk + 16];
+	::std::uint_least64_t const window{16ull << 10};
+	::std::uint_least64_t address{range.base - range.limit > window ? range.base - window : range.limit};
+	while (address + sizeof(global_build_key) <= range.base)
+	{
+		::std::size_t const remaining{static_cast<::std::size_t>(range.base - address)};
+		::std::size_t const want{remaining < chunk ? remaining : chunk};
+		::std::size_t got{};
+		if (nt_read(state.process, reinterpret_cast<void *>(address), buffer, want,
+					__builtin_addressof(got)) != 0 ||
+			got < sizeof(global_build_key))
+		{
+			// Uncommitted/guard page: step one page and keep going.
+			address += 0x1000;
+			continue;
+		}
+		for (::std::size_t i{}; i + sizeof(global_build_key) <= got; ++i)
+		{
+			if (__builtin_memcmp(buffer + i, global_build_key, sizeof(global_build_key)) == 0)
+			{
+				::std::size_t written{};
+				if (nt_write(state.process, reinterpret_cast<void *>(address + i),
+							 const_cast<::std::uint_least8_t *>(china_build_key), sizeof(china_build_key),
+							 __builtin_addressof(written)) == 0 &&
+					written == sizeof(china_build_key))
+				{
+					state.patched = state.patched + 1;
+				}
+			}
+		}
+		// Overlap the tail so a key split across two chunks is still seen.
+		address += got >= sizeof(global_build_key) - 1 ? got - (sizeof(global_build_key) - 1) : got;
+	}
+}
+
+	struct scan_worker_arg
+{
+	key_patch_state *state{};
+	::std::uint_least32_t id{};
+	::std::uint_least32_t workers{1};
+};
+
+::std::uint_least32_t refresh_thread(void *arg) noexcept
+{
+	key_patch_state &state{*static_cast<key_patch_state *>(arg)};
+	while (!state.stop)
+	{
+		refresh_stack_list(state);
+		::fast_io::win32::Sleep(50);
+	}
+	return 0;
+}
+
+::std::uint_least32_t scan_worker_thread(void *arg) noexcept
+{
+	scan_worker_arg &worker{*static_cast<scan_worker_arg *>(arg)};
+	key_patch_state &state{*worker.state};
+	while (!state.stop)
+	{
+		::std::uint_least32_t const count{state.stack_count};
+		for (::std::uint_least32_t i{worker.id}; i < count; i += worker.workers)
+		{
+			patch_key_in_stack(state, state.stacks[i]);
+		}
+		::fast_io::win32::Sleep(0);
+	}
+	return 0;
+}
+
+// The global x64 client decides its "product type" (the 4CC sent in the
+// realm-list ClientInfo, the realm connect packet and the realm join ticket)
+// in a static initializer.  Global builds write "WoW\0" (0x00576F57); the
+// China Release build writes "WoWC" (0x576F5743).  Changing just this value
+// after the process starts makes the global client present itself as WoWC and
+// the CN realm accepts the login.  The address below is the initialized global
+// for retail build 12.1.7.71263; it is a .data write, no code page is touched.
+//
+// `persist` keeps enforcing the value until the client exits, so a later reset
+// (reconnect, world connect) cannot silently put the global product back.
+void patch_cn_product(void *process, bool persist) throws
+{
+#if defined(_M_ARM64) || defined(__aarch64__)
+	::fast_io::io::perrln(
+		"wowlaunch: --global-on-cn is not implemented for ARM64 yet "
+		"(the product-type address is build/architecture specific).");
+	return;
+#else
+	constexpr ::std::uint_least64_t product_type_rva{0x6D51DE8ull};
+	constexpr ::std::uint_least32_t china_product{0x576F5743u}; // "WoWC"
+
+	::fast_io::win32::nt::process_basic_information pbi{};
+	::std::uint_least32_t returned{};
+	auto const status{::fast_io::win32::nt::NtQueryInformationProcess(
+		process,
+		::fast_io::win32::nt::process_information_class::ProcessBasicInformation,
+		__builtin_addressof(pbi), sizeof(pbi), __builtin_addressof(returned))};
+	if (status != 0)
+	{
+		::fast_io::io::perrln("wowlaunch: NtQueryInformationProcess failed, status=", status);
+		return;
+	}
+
+	::std::uint_least64_t image_base{};
+	::std::size_t transferred{};
+	if (::fast_io::win32::nt::NtReadVirtualMemory(
+			process, static_cast<char *>(pbi.PebBaseAddress) + 0x10,
+			__builtin_addressof(image_base), sizeof(image_base), __builtin_addressof(transferred)) != 0)
+	{
+		::fast_io::io::perrln("wowlaunch: could not read the client image base");
+		return;
+	}
+
+	void *const address{reinterpret_cast<void *>(image_base + product_type_rva)};
+	::std::uint_least32_t value{china_product};
+	bool stable{};
+	int corrections{};
+	int iterations{};
+	for (;;)
+	{
+		::std::uint_least32_t current{};
+		stable = ::fast_io::win32::nt::NtReadVirtualMemory(
+					 process, address, __builtin_addressof(current), sizeof(current),
+					 __builtin_addressof(transferred)) == 0 &&
+				 current == china_product;
+		if (!stable)
+		{
+			::fast_io::win32::nt::NtWriteVirtualMemory(
+				process, address, __builtin_addressof(value), sizeof(value),
+				__builtin_addressof(transferred));
+			++corrections;
+		}
+		::fast_io::win32::Sleep(10);
+		if (::fast_io::win32::WaitForSingleObject(process, 0) == 0)
+		{
+			break;
+		}
+		if (!persist && ++iterations >= 800)
+		{
+			break;
+		}
+	}
+	if (stable)
+	{
+		::fast_io::io::println(
+			"wowlaunch: CN product type patched (global client on CN, build 12.1.7.71263, corrections ",
+			corrections, ")");
+	}
+	else
+	{
+		::fast_io::io::println(
+			"wowlaunch: CN product type patch attempted (global client on CN, build 12.1.7.71263, corrections ",
+			corrections, ")");
+	}
+#endif
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+try
+{
+	options opt;
+
+	for (int i{1}; i < argc; ++i)
+	{
+		string_view const arg{::fast_io::mnp::os_c_str(argv[i])};
+
+		if (arg == "--region")
+		{
+			if (++i == argc)
+			{
+				::fast_io::io::perrln("missing value for --region");
+				return 2;
+			}
+			opt.region = string_view{::fast_io::mnp::os_c_str(argv[i])};
+		}
+		else if (arg == "--product")
+		{
+			if (++i == argc)
+			{
+				::fast_io::io::perrln("missing value for --product");
+				return 2;
+			}
+			opt.product = string_view{::fast_io::mnp::os_c_str(argv[i])};
+		}
+		else if (arg == "--uid")
+		{
+			if (++i == argc)
+			{
+				::fast_io::io::perrln("missing value for --uid");
+				return 2;
+			}
+			opt.uid = string_view{::fast_io::mnp::os_c_str(argv[i])};
+		}
+		else if (arg == "--exe")
+		{
+			if (++i == argc)
+			{
+				::fast_io::io::perrln("missing value for --exe");
+				return 2;
+			}
+			opt.exe = string_view{::fast_io::mnp::os_c_str(argv[i])};
+		}
+		else if (arg == "--cn-exe")
+		{
+			if (++i == argc)
+			{
+				::fast_io::io::perrln("missing value for --cn-exe");
+				return 2;
+			}
+			opt.cn_exe = string_view{::fast_io::mnp::os_c_str(argv[i])};
+		}
+		else if (arg == "--global-on-cn")
+		{
+			opt.global_on_cn = true;
+		}
+		else if (arg == "--dir")
+		{
+			if (++i == argc)
+			{
+				::fast_io::io::perrln("missing value for --dir");
+				return 2;
+			}
+			opt.dir = string_view{::fast_io::mnp::os_c_str(argv[i])};
+		}
+		else if (arg == "--launcher-login")
+		{
+			opt.launcher_login = true;
+			opt.launcher_login_set = true;
+		}
+		else if (arg == "--no-launcher-login")
+		{
+			opt.launcher_login = false;
+			opt.launcher_login_set = true;
+		}
+		else if (arg == "--no-wait")
+		{
+			opt.no_wait = true;
+		}
+		else if (arg == "--dry-run")
+		{
+			opt.dry_run = true;
+		}
+		else if (arg == "--check")
+		{
+			opt.check = true;
+		}
+		else if (arg == "-h" || arg == "--help")
+		{
+			usage();
+			return 0;
+		}
+		else if (arg == "--")
+		{
+			opt.extra_index = i + 1;
+			break;
+		}
+		else
+		{
+			::fast_io::io::perrln("unknown option: ", arg);
+			usage();
+			return 2;
+		}
+	}
+
+	bool const token_present{registry_has_web_token(opt.product)};
+	if (!opt.launcher_login_set)
+	{
+		opt.launcher_login = token_present;
+	}
+
+	string_view exe{opt.exe};
+	bool patch_product{};
+	bool need_alias{};
+	if (is_cn(opt.region))
+	{
+		if (opt.global_on_cn)
+		{
+			need_alias = !same_name(path_basename(opt.exe), path_basename(opt.cn_exe));
+			exe = need_alias ? opt.cn_exe : opt.exe;
+			patch_product = true;
+		}
+		else
+		{
+			if (!has_path_separator(opt.cn_exe) && !file_exists(opt.dir, opt.cn_exe))
+			{
+				::fast_io::io::perrln(
+					"wowlaunch: CN requires the China Release client (", opt.cn_exe, ").\n"
+					"Use --global-on-cn to start the global client and patch its product type,\n"
+					"or place the CN Wow.exe next to the global one as WowCN.exe.");
+				return 1;
+			}
+			exe = opt.cn_exe;
+		}
+	}
+
+	string_view const login_state{opt.launcher_login ? string_view{"yes"} : string_view{"no"}};
+	string_view const token_state{token_present ? string_view{"present"} : string_view{"absent"}};
+	string_view const patch_state{patch_product ? string_view{"yes"} : string_view{"no"}};
+	::fast_io::io::println(
+		"wowlaunch: region ", opt.region, ", exe ", exe,
+		", launcher-login ", login_state, ", token ", token_state,
+		", product-patch ", patch_state);
+
+	if (patch_product)
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: --global-on-cn: starting the global client as WowCN.exe, "
+			"patching the product type and substituting the CN world-auth build key "
+			"on the auth thread. Keep the launcher running until the character "
+			"screen is reached.");
+	}
+
+	if (opt.check || opt.dry_run)
+	{
+		return 0;
+	}
+
+	cn_alias alias{};
+	if (need_alias)
+	{
+		alias = make_cn_alias(opt.dir, opt.exe, opt.cn_exe);
+		if (!alias.active)
+		{
+			return 1;
+		}
+	}
+
+	{
+		// The game applies the last value of a CVar, so appending is enough and
+		// avoids rewriting the user's configuration.
+		u8string const dir_path{directory_path(opt.dir)};
+		::fast_io::dir_file dir(dir_path);
+		::fast_io::obuf_file config(::fast_io::at(dir), u8"WTF/Config.wtf", ::fast_io::open_mode::app);
+		::fast_io::io::print(config, "SET portal \"", opt.region, "\"\r\n");
+	}
+
+	u16string const exe_w{widen(exe)};
+	u16string const uid_w{widen(opt.uid)};
+	::fast_io::win32_process_args_with_argv0 args{exe_w};
+
+	if (opt.launcher_login)
+	{
+		args.append(::fast_io::win32_process_args_with_argv0{u"-launcherlogin"});
+	}
+	args.append(::fast_io::win32_process_args_with_argv0{u"-uid"});
+	args.append(::fast_io::win32_process_args_with_argv0{uid_w});
+
+	for (int i{opt.extra_index}; i != 0 && i < argc; ++i)
+	{
+		u16string const extra_w{widen(string_view{::fast_io::mnp::os_c_str(argv[i])})};
+		args.append(::fast_io::win32_process_args_with_argv0{extra_w});
+	}
+
+	u16string cwd_w;
+	char16_t const *cwd_ptr{};
+	if (!opt.dir.is_empty())
+	{
+		cwd_w = widen(opt.dir);
+		cwd_ptr = cwd_w.c_str();
+	}
+
+	::fast_io::win32::startupinfow si{};
+	si.cb = sizeof(si);
+	si.dwFlags = 0x00000100; // STARTF_USESTDHANDLES
+	si.hStdInput = ::fast_io::win32_stdin().handle;
+	si.hStdOutput = ::fast_io::win32_stdout().handle;
+	si.hStdError = ::fast_io::win32_stderr().handle;
+	::fast_io::win32::process_information pi{};
+
+	if (!::fast_io::win32::CreateProcessW(nullptr, args.args.data(), nullptr, nullptr, 1, 0x00000400 /* CREATE_UNICODE_ENVIRONMENT */, nullptr, cwd_ptr, &si, &pi))
+	{
+		::fast_io::io::perrln("CreateProcessW failed, GetLastError=", ::fast_io::win32::GetLastError());
+		release_cn_alias(alias);
+		return 1;
+	}
+
+	key_patch_state key_state{};
+	constexpr ::std::uint_least32_t key_workers{6};
+	void *key_threads[key_workers]{};
+	scan_worker_arg key_args[key_workers]{};
+	void *key_refresh{};
+	if (patch_product)
+	{
+		key_state.process = pi.hProcess;
+		key_state.process_id = pi.dwProcessId;
+		key_state.thread_access = 0x0040u; // THREAD_QUERY_INFORMATION
+		if (void *const ntdll{::fast_io::win32::GetModuleHandleW(u"ntdll.dll")}; ntdll != nullptr)
+		{
+			key_state.next_thread = reinterpret_cast<nt_get_next_thread_type>(
+				::fast_io::win32::GetProcAddress(ntdll, "NtGetNextThread"));
+		}
+		if (void *const kernel32{::fast_io::win32::GetModuleHandleW(u"kernel32.dll")}; kernel32 != nullptr)
+		{
+			key_state.create_snapshot = reinterpret_cast<create_snapshot_type>(
+				::fast_io::win32::GetProcAddress(kernel32, "CreateToolhelp32Snapshot"));
+			key_state.thread_first = reinterpret_cast<thread_walk_type>(
+				::fast_io::win32::GetProcAddress(kernel32, "Thread32First"));
+			key_state.thread_next = reinterpret_cast<thread_walk_type>(
+				::fast_io::win32::GetProcAddress(kernel32, "Thread32Next"));
+			key_state.open_thread = reinterpret_cast<open_thread_type>(
+				::fast_io::win32::GetProcAddress(kernel32, "OpenThread"));
+		}
+		if (key_state.next_thread != nullptr || key_state.create_snapshot != nullptr)
+		{
+			key_refresh = ::fast_io::win32::CreateThread(
+				nullptr, 0, refresh_thread, __builtin_addressof(key_state), 0, nullptr);
+			for (::std::uint_least32_t i{}; i != key_workers; ++i)
+			{
+				key_args[i].state = __builtin_addressof(key_state);
+				key_args[i].id = i;
+				key_args[i].workers = key_workers;
+				key_threads[i] = ::fast_io::win32::CreateThread(
+					nullptr, 0, scan_worker_thread, __builtin_addressof(key_args[i]), 0, nullptr);
+			}
+		}
+	}
+
+	if (patch_product)
+	{
+		// The key scanner has to stay alive until the client exits, so the
+		// alias can only be removed after this returns.
+		patch_cn_product(pi.hProcess, true);
+	}
+
+	key_state.stop = 1;
+	if (key_refresh != nullptr)
+	{
+		::fast_io::win32::WaitForSingleObject(key_refresh, 0xFFFFFFFFu);
+		::fast_io::win32::CloseHandle(key_refresh);
+	}
+	for (::std::uint_least32_t i{}; i != key_workers; ++i)
+	{
+		if (key_threads[i] != nullptr)
+		{
+			::fast_io::win32::WaitForSingleObject(key_threads[i], 0xFFFFFFFFu);
+			::fast_io::win32::CloseHandle(key_threads[i]);
+		}
+	}
+	if (patch_product && key_state.patched != 0)
+	{
+		::fast_io::io::println("wowlaunch: CN build key substituted on ",
+							   key_state.patched, " stack slot(s)");
+	}
+
+	{
+		::fast_io::win32_file process{pi.hProcess};
+		::fast_io::win32_file thread{pi.hThread};
+		if (!opt.no_wait || patch_product)
+		{
+			::fast_io::win32::WaitForSingleObject(process.native_handle(), 0xFFFFFFFFu);
+		}
+	}
+	release_cn_alias(alias);
+	return 0;
+}
+catch throws(::std::error e)
+{
+	::fast_io::io::perrln(e);
+	return 1;
+}

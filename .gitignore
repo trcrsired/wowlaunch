@@ -1,0 +1,24 @@
+# build outputs
+wowlaunch.exe
+wowlaunch_arm64.exe
+tools/*.so
+tools/proofcalc
+tools/keyfind
+tools/keyfind_dump
+tools/authscan
+tools/authscan_kdf
+tools/keyscan
+tools/keyscan_new
+tools/b2scan
+tools/ecdhscan
+tools/imgdump
+tools/rnglog
+tools/worldprobe
+
+# editor / OS noise
+*.o
+*.obj
+*.pdb
+*.ilk
+*.log
+.DS_Store
