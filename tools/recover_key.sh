@@ -43,9 +43,14 @@ if [ -z "$config" ] && [ -n "$version" ]; then
 fi
 [ -n "$config" ] && [ -f "$config" ] || { echo "config file not found" >&2; exit 2; }
 
-for f in auth.bin auth_mem.bin conn_keydata.bin conn_lc.bin conn_sc.bin; do
+for f in auth.bin conn_keydata.bin conn_lc.bin conn_sc.bin; do
     [ -f "$out/$f" ] || { echo "missing $out/$f" >&2; exit 1; }
 done
+if [ ! -f "$out/stackmem.bin" ] && [ ! -f "$out/auth_mem.bin" ] &&
+   ! ls "$out"/sigstack_*.bin >/dev/null 2>&1; then
+    echo "missing $out/sigstack_*.bin, $out/stackmem.bin, or $out/auth_mem.bin" >&2
+    exit 1
+fi
 
 seed=$(sed -n 's/^[[:space:]]*auth_check_seed[[:space:]]*=[[:space:]]*//p' "$config" | head -n1 | tr -d ' \t\r\n')
 [ -n "$seed" ] || { echo "no auth_check_seed in $config" >&2; exit 1; }
@@ -64,7 +69,13 @@ echo "recover: keydata=$keydata lc=$lc sc=$sc digest=$digest"
 # {address,length} header, so strip it.  Fall back to the full writable-memory
 # dump.
 image=""
-if [ -f "$out/stackmem.bin" ]; then
+if ls "$out"/sigstack_*.bin >/dev/null 2>&1; then
+    image="$out/sigstacks.img"
+    : > "$image"
+    for f in "$out"/sigstack_*.bin; do
+        tail -c +25 "$f" >> "$image"
+    done
+elif [ -f "$out/stackmem.bin" ]; then
     image="$out/stackmem.img"
     dd if="$out/stackmem.bin" of="$image" bs=1 skip=16 status=none 2>/dev/null ||
         tail -c +17 "$out/stackmem.bin" > "$image"

@@ -32,6 +32,13 @@
 //       sample the game thread with SIGPROF and dump the interrupted stack to
 //       sigstack.bin when the crypto routine is hit (this recovered the 16-byte
 //       per-build key at [rbp])
+//   AUTHD_SIGALL=1
+//       with AUTHD_SIG=1, dump every sampled stack to sigstack_<n>.bin instead
+//       of waiting for the known 71263 crypto RVAs.  Useful for a new build
+//       where the code moved: keyfind tests the collected stack windows.
+
+//   AUTHD_SIGBUDGET=N
+//       maximum number of AUTHD_SIGALL samples (default 200).
 //   AUTHD_PATCHSTACK=1
 //       experimental: with AUTHD_SIG=1, replace the global build key with the CN
 //       key inside the sampled stack (the digest is written before the key can
@@ -43,6 +50,9 @@
 //       continuously scan thread stacks for the global build key and replace it
 //       with the CN key (the launcher uses the same idea from the parent
 //       process; this in-process version is what proved it)
+//   AUTHD_KEEP_DIGEST=1
+//       with AUTHD_REWRITE_DIGEST=1, save the connection data but leave the
+//       client's original digest untouched, so the login still succeeds.
 //   AUTHD_REWRITE_DIGEST=1
 //       rewrite CMSG_AUTH_SESSION's 24-byte digest with the CN build key.  The
 //       connection object (KeyData at +8, localChallenge at +0x231,
@@ -121,11 +131,16 @@ static int  g_sig_signal = 0;
 static volatile int g_sig_ready = 0;
 static volatile int g_sig_hit = 0;
 static volatile unsigned long g_sig_count = 0;
+static int g_sig_all = 0;
+static int g_sig_budget = 200;
+static volatile unsigned long g_sig_dumped = 0;
 static volatile unsigned long g_sig_patched = 0;
 static int g_patchstack = 0;
 static char g_sig_path[512];
 static unsigned long long g_sig_bases[16];
 static int  g_sig_nbases = 0;
+static unsigned long long g_sig_ranges[32][2];
+static int  g_sig_nranges = 0;
 static unsigned char g_sig_buf[0x40000];
 static int  g_modfirst = 0;
 static int  g_mod_dumped = 0;
@@ -172,6 +187,7 @@ static int g_patch_out_seed = 0;
 static unsigned char g_sc[32];
 static int g_have_sc = 0;
 static int g_rewrite_digest = 0;
+static int g_keep_digest = 0;
 static unsigned char g_auth_check_seed[32] = {
     0xde,0x3a,0x2a,0x8e,0x6b,0x89,0x52,0x66,0x88,0x9d,0x7e,0x7a,0x77,0x1d,0x5d,0x1f,
     0x4e,0xd9,0x0c,0x23,0x9b,0xcd,0x0e,0xdc,0xd2,0xe8,0x04,0x3a,0x68,0x64,0xc7,0xb0};
@@ -640,14 +656,57 @@ static void sig_sample(int sig, siginfo_t *si, void *vp)
     ucontext_t *uc = (ucontext_t *)vp;
     unsigned long long rip = (unsigned long long)uc->uc_mcontext.gregs[REG_RIP];
     int in = 0;
-    for (int i = 0; i < g_sig_nbases; i++) {
+    for (int i = 0; i < g_sig_nbases && !in; i++) {
         unsigned long long d = rip - g_sig_bases[i];
-        if ((d >= 0x216777cULL && d < 0x2167cb0ULL) ||
-            (d >= 0x42e8c10ULL && d < 0x42e9d00ULL) ||
-            (d >= 0x3a67000ULL && d < 0x3a69000ULL)) { in = 1; break; }
+        for (int r = 0; r < g_sig_nranges; r++) {
+            if (d >= g_sig_ranges[r][0] && d < g_sig_ranges[r][1]) { in = 1; break; }
+        }
     }
     unsigned long long rsp = (unsigned long long)uc->uc_mcontext.gregs[REG_RSP];
     unsigned long long rbp = (unsigned long long)uc->uc_mcontext.gregs[REG_RBP];
+    if (g_sig_all) {
+        // Only dump samples that landed in a configured crypto range.  Keep
+        // the stack window small and append the buffers pointed at by the
+        // argument registers; the KeyData||buildKey buffer is usually one of
+        // them.
+        if (!in) return;
+        unsigned long idx = __sync_fetch_and_add(&g_sig_dumped, 1);
+        if (idx >= (unsigned long)g_sig_budget) return;
+        unsigned long long rax = (unsigned long long)uc->uc_mcontext.gregs[REG_RAX];
+        unsigned long long rbx = (unsigned long long)uc->uc_mcontext.gregs[REG_RBX];
+        unsigned long long rcx = (unsigned long long)uc->uc_mcontext.gregs[REG_RCX];
+        unsigned long long rdx = (unsigned long long)uc->uc_mcontext.gregs[REG_RDX];
+        unsigned long long rsi = (unsigned long long)uc->uc_mcontext.gregs[REG_RSI];
+        unsigned long long rdi = (unsigned long long)uc->uc_mcontext.gregs[REG_RDI];
+        unsigned long long r8 = (unsigned long long)uc->uc_mcontext.gregs[REG_R8];
+        unsigned long long r9 = (unsigned long long)uc->uc_mcontext.gregs[REG_R9];
+        int memfd = raw_open("/proc/self/mem", O_RDONLY, 0);
+        char path[512];
+        snprintf(path, sizeof path, "%s/sigstack_%lu.bin", g_out, idx);
+        int ofd = raw_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (memfd >= 0 && ofd >= 0) {
+            uint64_t hdr[8] = { rip, rsp, rbp, rax, rbx, rcx, rdx, rsi };
+            raw_write_all(ofd, hdr, sizeof hdr);
+            unsigned char small[4096];
+            ssize_t r = syscall(SYS_pread64, memfd, small, sizeof small,
+                                (off_t)(rsp & ~0xfffULL));
+            if (r > 0) raw_write_all(ofd, small, (size_t)r);
+            unsigned long long regs[6] = { rcx, rdx, rsi, rdi, r8, r9 };
+            for (int i = 0; i < 6; i++) {
+                unsigned long long a = regs[i];
+                if (a < 0x10000ULL || a > 0x00007fffffffffffULL) continue;
+                unsigned char b[256];
+                ssize_t rr = syscall(SYS_pread64, memfd, b, sizeof b, (off_t)a);
+                if (rr <= 0) continue;
+                uint64_t rh[2] = { a, (uint64_t)rr };
+                raw_write_all(ofd, rh, sizeof rh);
+                raw_write_all(ofd, b, (size_t)rr);
+            }
+        }
+        if (memfd >= 0) syscall(SYS_close, memfd);
+        if (ofd >= 0) syscall(SYS_close, ofd);
+        return;
+    }
     if (g_patchstack) {
         int mfd2 = raw_open("/proc/self/mem", O_RDWR, 0);
         if (mfd2 >= 0) {
@@ -698,6 +757,28 @@ static void sig_sample(int sig, siginfo_t *si, void *vp)
     raw_write_all(ofd, hdr, sizeof hdr);
     ssize_t r = syscall(SYS_pread64, memfd, g_sig_buf, sizeof g_sig_buf, (off_t)(rsp & ~0xfffULL));
     if (r > 0) raw_write_all(ofd, g_sig_buf, (size_t)r);
+    // The SHA-512 data pointer often points at KeyData||buildKey, which is not
+    // on the stack.  Append the small buffers referenced by the argument
+    // registers so an offline search can find the key directly.
+    {
+        unsigned long long regs[6] = {
+            (unsigned long long)uc->uc_mcontext.gregs[REG_RCX],
+            (unsigned long long)uc->uc_mcontext.gregs[REG_RDX],
+            (unsigned long long)uc->uc_mcontext.gregs[REG_RSI],
+            (unsigned long long)uc->uc_mcontext.gregs[REG_RDI],
+            (unsigned long long)uc->uc_mcontext.gregs[REG_R8],
+            (unsigned long long)uc->uc_mcontext.gregs[REG_R9]};
+        for (int i = 0; i < 6; i++) {
+            unsigned long long a = regs[i];
+            if (a < 0x10000ULL || a > 0x00007fffffffffffULL) continue;
+            unsigned char b[256];
+            ssize_t rr = syscall(SYS_pread64, memfd, b, sizeof b, (off_t)a);
+            if (rr <= 0) continue;
+            uint64_t rh[2] = { a, (uint64_t)rr };
+            raw_write_all(ofd, rh, sizeof rh);
+            raw_write_all(ofd, b, (size_t)rr);
+        }
+    }
     syscall(SYS_close, memfd);
     syscall(SYS_close, ofd);
     g_sig_hit = 1;
@@ -754,11 +835,14 @@ static void *sig_sender(void *arg)
     if (!ntids) { tids[0] = tid; ntids = 1; }
     struct timespec t0, tn;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (long i = 0; !g_sig_hit; i++) {
+    for (long i = 0; !g_sig_hit &&
+                    (!g_sig_all || g_sig_dumped < (unsigned long)g_sig_budget); i++) {
         syscall(SYS_tgkill, pid, tids[i % ntids], g_sig_signal);
         if ((i & 0xffff) == 0) {
             clock_gettime(CLOCK_MONOTONIC, &tn);
-            if (tn.tv_sec > t0.tv_sec || (tn.tv_sec == t0.tv_sec && tn.tv_nsec - t0.tv_nsec >= 500000000L))
+            long const limit = g_sig_all ? 5000000000L : 500000000L;
+            if (tn.tv_sec > t0.tv_sec ||
+                (tn.tv_sec == t0.tv_sec && tn.tv_nsec - t0.tv_nsec >= limit))
                 break;
         }
     }
@@ -871,7 +955,8 @@ static int rewrite_wire_digest(unsigned char *packet, size_t len)
                             SHA512(dkin, sizeof dkin, dk);
                             HMAC(EVP_sha512(), dk, sizeof dk, msg, sizeof msg, out, &ol);
                             int cn_match = memcmp(out, dg, 24) == 0;
-                            memcpy(dg, out, 24);
+                            if (!g_keep_digest)
+                                memcpy(dg, out, 24);
 
                             save_file("conn_keydata.bin", rec + 8, 64);
                             save_file("conn_sc.bin", g_sc, 32);
@@ -1456,6 +1541,31 @@ static char *trim(char *s)
     return s;
 }
 
+static void add_sig_range(unsigned long long lo, unsigned long long hi)
+{
+    if (g_sig_nranges < 32 && hi > lo) {
+        g_sig_ranges[g_sig_nranges][0] = lo;
+        g_sig_ranges[g_sig_nranges][1] = hi;
+        g_sig_nranges++;
+    }
+}
+
+static void parse_sig_ranges(const char *s)
+{
+    while (s && *s) {
+        while (*s == ',' || *s == ' ' || *s == '\t') s++;
+        if (!*s) break;
+        char *end = NULL;
+        unsigned long long lo = strtoull(s, &end, 0);
+        if (end == s || *end != '-') break;
+        s = end + 1;
+        unsigned long long hi = strtoull(s, &end, 0);
+        if (end == s) break;
+        add_sig_range(lo, hi);
+        s = end;
+    }
+}
+
 static int load_config_file(const char *path)
 {
     FILE *f = fopen(path, "r");
@@ -1482,6 +1592,9 @@ static int load_config_file(const char *path)
         } else if (!strcmp(key, "auth_check_seed")) {
             if (parse_hex(value, g_auth_check_seed, 32)) { g_have_auth_check_seed = 1; loaded = 1; }
             else fprintf(stderr, "authdump: bad auth_check_seed in %s\n", path);
+        } else if (!strcmp(key, "sig_ranges")) {
+            parse_sig_ranges(value);
+            loaded = 1;
         }
     }
     fclose(f);
@@ -1525,7 +1638,15 @@ static void init(void)
 {
     const char *p = getenv("AUTHD_OUT");
     if (p && *p) snprintf(g_out, sizeof g_out, "%s", p);
+    // Default 71263 crypto ranges; a config sig_ranges= line adds/overrides.
+    add_sig_range(0x216777cULL, 0x2167cb0ULL);
+    add_sig_range(0x42e8c10ULL, 0x42e9d00ULL);
+    add_sig_range(0x3a67000ULL, 0x3a69000ULL);
+    const char *sgr = getenv("AUTHD_SIG_RANGES");
+    if (sgr) parse_sig_ranges(sgr);
     load_config();
+    if (g_sig_nranges)
+        fprintf(stderr, "authdump: sig ranges=%d\n", g_sig_nranges);
     const char *mm = getenv("AUTHD_MEM");
     if (mm) g_mem = atoi(mm);
     const char *st = getenv("AUTHD_STACK");
@@ -1558,6 +1679,10 @@ static void init(void)
     if (po) g_poll = atoi(po);
     const char *sg = getenv("AUTHD_SIG");
     if (sg) g_sig_on = atoi(sg);
+    const char *sa2 = getenv("AUTHD_SIGALL");
+    if (sa2) g_sig_all = atoi(sa2);
+    const char *sb = getenv("AUTHD_SIGBUDGET");
+    if (sb) g_sig_budget = atoi(sb);
     const char *mf = getenv("AUTHD_MODFIRST");
     if (mf) g_modfirst = atoi(mf);
     const char *uu = getenv("AUTHD_U64");
@@ -1651,6 +1776,8 @@ static void init(void)
     }
     const char *rw = getenv("AUTHD_REWRITE_DIGEST");
         if (rw) g_rewrite_digest = atoi(rw);
+    const char *kd = getenv("AUTHD_KEEP_DIGEST");
+        if (kd) g_keep_digest = atoi(kd);
     }
     syscall(SYS_mkdirat, AT_FDCWD, g_out, 0755);
     start_stackkey();
