@@ -77,55 +77,183 @@ Battle.net launch-option order is preserved: `-launcherlogin` before `-uid`.
 
 ## How it works
 
-Three things have to line up for the CN server to accept the global client.
+### The short version
 
-### 1. Program name selects the realm/world-auth variant
+The global and China clients are the same build. The CN server does not actually
+require the China executable; it requires a CN **program name** (so Battle.net
+issues the CN realm ticket and `JoinSecret`) and a CN **per-build world-auth
+key** (so the world server accepts the auth proof). The launcher supplies both
+without changing the client on disk:
 
-With the **same** global binary, running it as `WowCN.exe` makes Battle.net
-issue a CN realm join ticket and CN `JoinSecret`; running it as `Wow.exe` does
-not. The launcher therefore starts the global binary through a temporary
-`WowCN.exe` hardlink. The CN binary is not required.
+1. it starts the official global `Wow.exe` through a temporary hardlink named
+   `WowCN.exe`;
+2. it writes the CN product-type 4CC into the client's initialized `.data`;
+3. it replaces the 16-byte global build key on the auth thread's stack with the
+   CN build key.
 
-### 2. Product type
+The client then computes the correct CN proof itself. Everything else — the
+Battle.net login, the realm join, the session key, the encryption key, the
+encrypted world stream — is the client's normal code path.
 
-The client decides its 4CC product type in an initialized `.data` value:
+```text
+wowlaunch                      Battle.net                 CN world server
+    |                              |                             |
+    | start Wow.exe as WowCN.exe   |                             |
+    |----------------------------->|                             |
+    |                              |                             |
+    | bnet login + realm list      |                             |
+    |<-----------------------------|                             |
+    | realm join ticket (CN)       |                             |
+    |<-----------------------------|                             |
+    |                              |                             |
+    | patch product type -> WoWC   |                             |
+    | connect to world server ---------------------------------->|
+    |                              |                             |
+    |                              |  SMSG_AUTH_CHALLENGE (0x04)  |
+    |<-----------------------------------------------------------|
+    | auth thread decodes buildKey onto its stack                |
+    | launcher swaps global key -> CN key                        |
+    | CMSG_AUTH_SESSION with CN digest ------------------------->|
+    |                              |     accepted; encrypted     |
+    |<-----------------------------------------------------------|
+```
+
+### The longer walkthrough
+
+#### 1. Start the global binary under the CN name
+
+Battle.net chooses the realm/auth variant from the executable's program name.
+With the **same** binary:
+
+- named `Wow.exe`, Battle.net treats it as the global client;
+- named `WowCN.exe`, Battle.net treats it as the CN client and issues a CN realm
+  join ticket and CN `JoinSecret`.
+
+The binary does not need to be the China distribution for this. The launcher
+creates a hardlink named `WowCN.exe` to `Wow.exe` in the game directory and
+starts that link. If a real `WowCN.exe` exists, it is moved to
+`WowCN.exe.wowlaunch-real` for the run and restored when the client exits. A
+marker file (`WowCN.exe.wowlaunch-link`) lets the next run recover if the
+launcher is killed mid-session.
+
+This step was the key discovery: patching only the `ClientInfo` `type` field to
+`WoWC` is not enough, because the variant and the server-side session key are
+chosen earlier, from the program name.
+
+#### 2. Patch the product type
+
+The client stores its 4CC product type in an initialized `.data` value. Global
+builds write `WoW\0` (`0x00576F57`); China builds write `WoWC` (`0x576F5743`).
+The launcher finds the image base through the child process's PEB
+(`NtQueryInformationProcess`), then writes the CN value with
+`NtWriteVirtualMemory`.
 
 | item | value |
 | --- | --- |
-| build | 12.1.7.71263 |
+| build | `12.1.7.71263` |
 | product-type RVA | `0x6D51DE8` |
 | global value | `0x00576F57` (`"WoW\0"`) |
 | CN value | `0x576F5743` (`"WoWC"`) |
 
-The launcher writes the CN value with `NtReadVirtualMemory` /
-`NtWriteVirtualMemory` and keeps enforcing it until the client exits.
+The value is not a one-shot patch: the client can reset it during startup or
+reconnects, so the launcher keeps enforcing it until the process exits.
 
-### 3. The per-build world-auth key
+#### 3. Battle.net login and the realm join
 
-The world-auth proof is
+The client connects to Battle.net normally and logs in with the launcher token
+or the in-game form. Battle.net returns:
+
+- the realm list for the account;
+- a realm join ticket;
+- the `JoinSecret` for that realm session.
+
+Because the process is named `WowCN.exe`, this is the CN variant. Nothing in the
+launcher touches this exchange; the client handles it as usual.
+
+#### 4. The world connection and the auth challenge
+
+The client connects to the CN world server (for example
+`116.62.176.63:3724`). The server sends `SMSG_AUTH_CHALLENGE` (opcode `0x04`).
+Its 65-byte payload contains:
 
 ```text
+dosChallenge[32]     // ignored by the proof
+serverChallenge[32]  // used by the proof
+dosZeroBits = 1
+```
+
+The client also generates a 32-byte `localChallenge`.
+
+#### 5. The build key lands on the auth thread's stack
+
+The world-auth proof is:
+
+```text
+KeyData   = clientSecret[32] || JoinSecret[32]
 digestKey = SHA512(KeyData || buildKey)
 digest    = HMAC-SHA512(digestKey,
                         localChallenge || serverChallenge || AuthCheckSeed)[0:24]
 ```
 
-with `KeyData = clientSecret || JoinSecret` from the Battle.net realm join. The
-two builds carry different 16-byte `buildKey` values:
+`KeyData`, the challenges, and the seeds are all normal session values. The only
+region-dependent input is the 16-byte `buildKey`:
 
 ```text
-CN  (WoWC, 12.1.7.71263)   2bb9dfae49da4655087576b06f68eb91
-global (WoW, 12.1.7.71263) 749ce9a4ec5a7f399b89fc03d53581ca
+CN     2bb9dfae49da4655087576b06f68eb91
+global 749ce9a4ec5a7f399b89fc03d53581ca
 ```
 
-The key is not a static value in the image. The client decodes it into a stack
-slot of the world-auth thread just before computing the proof. The launcher
-scans the top 16 KiB of each thread stack (via `NtGetNextThread` / Toolhelp),
-finds the global key, and overwrites it with the CN key. The client then
-computes the CN digest itself. Session and encryption keys do not depend on the
-build key, so nothing else needs to change.
+The key is not a plain constant in the image. The client decodes it at run time
+and writes the 16 bytes into a stack slot of the world-auth thread just before
+computing the proof. While the expensive proof is computed, the key remains in
+that slot.
 
-The full protocol, offsets, and constants are documented in
+The launcher finds it like this:
+
+- enumerate the client's threads (`NtGetNextThread`, or Toolhelp32);
+- read each thread's TEB to get `StackBase` / `StackLimit`;
+- read the top 16 KiB of each stack (the auth frame is near the current stack
+  top);
+- search for the 16-byte global key;
+- overwrite every occurrence with the CN key (`NtWriteVirtualMemory`).
+
+Timing matters, so the launcher runs a small refresh thread (to pick up threads
+created later) and six scanner threads. The scan is cheap: only the top of each
+stack is read, and the key sits about `0x15a0` bytes below the stack top. Once
+the slot is changed, the client's own HMAC-SHA512 code produces the CN digest.
+
+#### 6. Why only the digest needs the key
+
+The other derived values do not depend on `buildKey`:
+
+```text
+sessionKey = SessionKeyGenerator_SHA512(
+                 HMAC-SHA512(SHA512(KeyData),
+                             serverChallenge || localChallenge || SessionKeySeed))[0:40]
+
+encryptKey = HMAC-SHA512(sessionKey,
+                         localChallenge || serverChallenge || EncryptionKeySeed)[0:32]
+```
+
+So the client's session key and encrypted world stream stay valid. Only the
+24-byte digest changes, and that is exactly what the server validates against
+the CN build key.
+
+#### 7. The server accepts the session
+
+The client sends `CMSG_AUTH_SESSION` with the CN digest. The CN server validates
+it, accepts the session, and switches to the normal encrypted world stream. The
+character list and the world then load as usual. The launcher does not touch any
+of that traffic.
+
+#### 8. Cleanup
+
+When the client exits, the launcher stops the scanner, removes the temporary
+`WowCN.exe` link, deletes the marker, and moves the real `WowCN.exe` back. If the
+launcher itself is killed, the marker makes the next `--global-on-cn` run restore
+the files before starting.
+
+The full protocol, offsets, constants, and the capture/verification tools are in
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 
 ## Why this is not cheating, and why the inconsistency is Blizzard's
