@@ -25,6 +25,56 @@ This project makes the official global client present itself correctly to the
 CN realm. It is interoperability work, not a private server, not a cheat, and not
 an anti-cheat bypass.
 
+## Background: one client became two
+
+Before the CN service relaunch, World of Warcraft used a single client build
+across regions. CN was not a separate executable distribution: the same client
+connected to CN realms with localized data. There was one `Wow.exe` to install,
+update, and support.
+
+After the CN relaunch, Blizzard began shipping a separate China Release
+`Wow.exe` alongside the global client. The two are the same game build but
+different distributions: the global binary loads `Wow_loader.dll`; the CN binary
+is monolithic and carries `NetEaseAntiCheatInterface`, `wowAccountID`, and
+`realmCfgID`. Battle.net also ties the realm/auth variant to the program name,
+so the two binaries are no longer interchangeable even though the game build is
+the same.
+
+This split creates problems that did not exist with the single-client model:
+
+- **Windows on ARM:** the CN CDN ships a generic ARM64 build, not a China
+  Release build. It lacks the CN bits and fails CN authentication
+  (`WOW51900243` / result `243`). There is no official ARM64 way to play CN.
+- **Linux / Wine / Steam Deck:** the CN client is a different monolithic
+  executable with a different anti-cheat surface, so users cannot simply use the
+  client they already run. Maintaining two binaries is extra work for every
+  compatibility layer.
+- **One install, multiple regions:** players with a CN account and a global
+  account need two client copies and two launchers, even though the game build
+  is identical.
+- **Support and updates:** two distributions mean two failure modes, two
+  download paths, and two sets of platform gaps.
+
+The global client is technically capable of CN: as this project demonstrates,
+the CN server accepts it once the CN name and CN per-build key are used. The
+split is a packaging/launcher decision, not a protocol requirement.
+
+### A request to Blizzard
+
+Please restore the previous single-client behavior, or at least ship the China
+Release variant for every supported platform and architecture:
+
+- one official client that can select the region at login, instead of a
+  separate executable per region;
+- an official CN build for Windows on ARM (and, where supported, Linux/Wine);
+- stop making the realm/auth variant depend on the executable's program name
+  and a separate per-build key packaging.
+
+This is not a request to remove anti-cheat or to weaken security. It is a
+request to stop splitting one game build into incompatible distributions.
+Windows on ARM, Linux, and users with a single install are paying for a
+packaging decision that the protocol does not require.
+
 ## Quick start
 
 1. Put `wowlaunch.exe` in your `_retail_` directory (or pass `--dir`).

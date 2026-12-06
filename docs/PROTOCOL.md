@@ -28,6 +28,10 @@ they are different distributions:
   `NetEaseAntiCheatInterface`, `wowAccountID`, and `realmCfgID`; the global
   binary does not.
 
+Historically one client was used across regions. The separate CN distribution
+appeared with the CN relaunch; see the README for the platform problems this
+split creates.
+
 `wow_loader.dll` and `libxell.dll` are byte-identical between the installs, so
 the region differences are confined to `Wow.exe`.
 

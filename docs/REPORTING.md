@@ -24,6 +24,24 @@ per-build key, not the CN executable. In other words, the official global client
 is already capable of logging in to CN; the launcher only supplies the CN key
 that the client itself would have used if it were the CN distribution.
 
+## Historical context
+
+Before the CN service relaunch, one client build was used across regions; CN was
+not a separate executable distribution. After the relaunch, Blizzard began
+shipping a separate China Release `Wow.exe` next to the global client. The two
+are the same game build but different distributions, and Battle.net ties the
+realm/auth variant to the executable's program name.
+
+That split is what makes Windows on ARM, Linux/Wine, and single-install users
+fall through the cracks: the CN CDN has no China Release ARM64 build, and each
+compatibility layer has to deal with a different monolithic executable and
+anti-cheat surface.
+
+A reasonable resolution is to restore the previous single-client behavior, or to
+ship the China Release variant for every supported platform/architecture. This
+does not require removing anti-cheat or weakening security; it only requires not
+splitting one game build into incompatible distributions.
+
 ## What to include
 
 - Your account name / battletag and the action date.
@@ -69,6 +87,18 @@ that the client itself would have used if it were the CN distribution.
 >
 > This was an interoperability/region-access attempt, not a gameplay advantage.
 > I did not alter movement, combat, items, currency, or any server response.
+>
+> I would also ask you to reconsider the separate China Release distribution.
+> Before the CN relaunch, the game used one client across regions. After the
+> relaunch, the CN client became a separate executable, and the realm/auth
+> variant is tied to the program name. This split is why Windows on ARM has no
+> China Release build, why Linux/Wine users cannot use the client they already
+> run, and why a single install cannot cover both a CN and a global account.
+> The global client is technically accepted by the CN server once the CN name
+> and CN key are used, so the split is a packaging decision, not a protocol
+> requirement. Please restore the single-client behavior, or ship the CN
+> variant for all supported platforms and architectures, without weakening
+> anti-cheat.
 >
 > Could you please review the action and confirm whether using the official
 > global client on a CN realm this way is considered a violation? If it is,
