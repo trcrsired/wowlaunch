@@ -1137,6 +1137,117 @@ void patch_key_in_stack(key_patch_state &state, stack_range const &range) noexce
 	return 0;
 }
 
+using virtual_query_type = ::std::size_t (*)(void *, void const *, void *, ::std::size_t) noexcept;
+
+struct target_region_info
+{
+	void *base{};
+	void *allocation_base{};
+	::std::uint_least32_t allocation_protect{};
+	::std::uint_least32_t partition{};
+	::std::size_t region_size{};
+	::std::uint_least32_t state{};
+	::std::uint_least32_t protect{};
+	::std::uint_least32_t type{};
+	::std::uint_least32_t pad{};
+};
+
+// On the ARM64 client the proof does not read any of the stack copies the
+// launcher rewrites (the world answers ERROR_DENIED although 80 slots were
+// patched), so every writable region is swept as well: heap, writable image
+// data, and the stacks a second time.  The handle comes from CreateProcess, so
+// it has PROCESS_VM_WRITE even though an external tool cannot get one.
+void patch_key_in_heap(key_patch_state &state) noexcept
+{
+	auto const nt_read{::fast_io::win32::nt::NtReadVirtualMemory};
+	auto const nt_write{::fast_io::win32::nt::NtWriteVirtualMemory};
+	void *const kernel32{::fast_io::win32::GetModuleHandleW(u"kernel32.dll")};
+	if (kernel32 == nullptr)
+	{
+		return;
+	}
+	auto const virtual_query{reinterpret_cast<virtual_query_type>(
+		::fast_io::win32::GetProcAddress(kernel32, "VirtualQueryEx"))};
+	if (virtual_query == nullptr)
+	{
+		return;
+	}
+	constexpr ::std::size_t chunk{64 * 1024};
+	constexpr ::std::size_t key_size{china_build_key.size()};
+	::fast_io::array<unsigned char, chunk + 16> buffer;
+	for (::std::uint_least64_t address{}; address != 0x7FFFFFFF0000ull;)
+	{
+		target_region_info info{};
+		if (virtual_query(state.process, reinterpret_cast<void const *>(static_cast<::std::uintptr_t>(address)),
+						  __builtin_addressof(info), sizeof(info)) == 0 ||
+			info.region_size == 0)
+		{
+			break;
+		}
+		auto const next{address + info.region_size};
+		auto const base_protect{info.protect & 0xFFu};
+		bool const writable{base_protect == 0x04u || base_protect == 0x08u ||
+							base_protect == 0x40u || base_protect == 0x80u};
+		if (info.state == 0x1000u /*MEM_COMMIT*/ && writable && (info.protect & 0x100u) == 0)
+		{
+			::std::size_t carry{};
+			for (::std::uint_least64_t offset{}; offset < info.region_size;)
+			{
+				auto const want{static_cast<::std::size_t>(
+					(info.region_size - offset < chunk) ? (info.region_size - offset) : chunk)};
+				::std::size_t got{};
+				if (nt_read(state.process,
+							reinterpret_cast<void *>(static_cast<::std::uintptr_t>(address + offset)),
+							buffer.data() + carry, want, __builtin_addressof(got)) != 0 ||
+					got == 0)
+				{
+					carry = 0;
+					offset += want;
+					continue;
+				}
+				auto const total{carry + got};
+				auto const block_base{address + offset - carry};
+				for (::std::size_t i{}; i + key_size <= total; ++i)
+				{
+					for (auto const &candidate : global_build_keys)
+					{
+						if (__builtin_memcmp(buffer.data() + i, candidate.data(), key_size) != 0)
+						{
+							continue;
+						}
+						::std::size_t written{};
+						if (nt_write(state.process,
+									 reinterpret_cast<void *>(static_cast<::std::uintptr_t>(block_base + i)),
+									 state.china_key.data(), key_size,
+									 __builtin_addressof(written)) == 0 &&
+							written == key_size)
+						{
+							state.patched = state.patched + 1;
+						}
+						__builtin_memcpy(buffer.data() + i, state.china_key.data(), key_size);
+						break;
+					}
+				}
+				carry = total < (key_size - 1) ? total : (key_size - 1);
+				__builtin_memmove(buffer.data(), buffer.data() + total - carry, carry);
+				offset += got;
+			}
+		}
+		address = next;
+	}
+}
+
+::std::uint_least32_t heap_worker_thread(void *arg) noexcept
+{
+	key_patch_state &state{*static_cast<key_patch_state *>(arg)};
+	while (!state.stop)
+	{
+		patch_key_in_heap(state);
+		::fast_io::win32::Sleep(1);
+	}
+	return 0;
+}
+
 // The global x64 client decides its "product type" (the 4CC sent in the
 // realm-list ClientInfo, the realm connect packet and the realm join ticket)
 // in a static initializer.  Global builds write "WoW\0" (0x00576F57); the
@@ -1811,6 +1922,7 @@ try
 		::fast_io::win32_file{}, ::fast_io::win32_file{}, ::fast_io::win32_file{}};
 	::fast_io::array<scan_worker_arg, key_workers> key_args{};
 	::fast_io::win32_file key_refresh{};
+	::fast_io::win32_file key_heap{};
 	if (patch_product)
 	{
 		key_state.process = pi.hProcess;
@@ -1844,6 +1956,8 @@ try
 				key_threads[i] = ::fast_io::win32_file{::fast_io::win32::CreateThread(
 					nullptr, 0, scan_worker_thread, __builtin_addressof(key_args[i]), 0, nullptr)};
 			}
+			key_heap = ::fast_io::win32_file{::fast_io::win32::CreateThread(
+				nullptr, 0, heap_worker_thread, __builtin_addressof(key_state), 0, nullptr)};
 		}
 	}
 
@@ -1866,10 +1980,14 @@ try
 			::fast_io::win32::WaitForSingleObject(key_threads[i].native_handle(), 0xFFFFFFFFu);
 		}
 	}
+	if (key_heap)
+	{
+		::fast_io::win32::WaitForSingleObject(key_heap.native_handle(), 0xFFFFFFFFu);
+	}
 	if (patch_product && key_state.patched != 0)
 	{
 		::fast_io::io::println("wowlaunch: CN build key substituted on ",
-							   key_state.patched, " stack slot(s)");
+							   key_state.patched, " slot(s) (stacks and writable memory)");
 	}
 
 	{

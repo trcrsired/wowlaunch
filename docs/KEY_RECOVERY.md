@@ -508,3 +508,54 @@ the reply.
 
 The launcher therefore matches **either** global key; `--build-key` still
 overrides the CN key it substitutes.
+
+### Why the ARM64 substitution cannot work client-side
+
+TrinityCore's `WorldSocket::HandleAuthSession` shows how the server picks the
+key, and it explains both error codes we see:
+
+```text
+buildVariant = (joinTicket->platform(), joinTicket->clientarch(), joinTicket->type())
+key = buildInfo->AuthKeys.find(buildVariant)
+  not found      -> ERROR_BAD_VERSION   -> WOW51900243
+  digest differs -> ERROR_DENIED        -> WOW51900226
+```
+
+Measured on the native ARM64 client against CN:
+
+| configuration | reply |
+| --- | --- |
+| no patches | `WOW51900243` = no key for the variant |
+| product 4CC patched to `WoWC` | `WOW51900226` = key exists, digest wrong |
+
+So the CN key table does have an entry for the variant our ticket names; the
+failure is that the client signs with a different key. That key cannot be
+replaced from outside the process:
+
+- the launcher rewrites 80 stack slots per login, and the substitution is in
+  place long before the proof (in a captured corpus the CN key first appears at
+  offset 143056, the auth build-info string at 4217456), yet the digest does not
+  change;
+- widening the stack window from 64 KiB to 512 KiB changes nothing;
+- the launcher also sweeps every writable region (heap, writable image data,
+  stacks) in a dedicated thread — still `ERROR_DENIED`;
+- the key is absent from an idle client (0 hits in 4.78 GB), so it is
+  materialised at proof time and never lives long enough to be caught.
+
+Product/architecture spoofing is complete and verified but cannot help by
+itself: `arm64` -> `x86_64` in the arch name table at `0x40e3e54` makes the
+client build `Windows 11 (...) x86_64`, and the two `.rdata` product strings are
+login-side, not the world 4CC:
+
+- `0x3bad490` selects the `Launch Options\<product>` token (patching it shows the
+  login form; a copied `WoWC` token entry makes it log in again);
+- `0x3eb7bb0` is the Battle.net web-login product (patching it gives
+  `BLZ51900077`).
+
+The world 4CC the launcher patches lives in `.data` and is built at runtime from
+a source that is not a `WoW\0` literal and not a `0x00576F57` immediate, so the
+client still selects its key before that patch lands. Making it *start* as
+`WoWC` is the only remaining client-side route, and that needs the 4CC writer,
+which a debugger watchpoint would find but `cdb` could not run against this
+client (it stops immediately on an illegal instruction in
+`ntdll!NtWaitForWorkViaWorkerFactory+0x4` and sits at 0 CPU).
