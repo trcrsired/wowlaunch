@@ -36,6 +36,11 @@ interactive console session.
   reproduces the digest in all seven independent global captures on this
   machine. The global `Wow.exe` can be fetched from the CDN (see below) and has
   PDB `Wow.pdb` (GUID `6d0c8cb09396eb439adebd9595032aa4`, age 1).
+- End-to-end verified on 71319: the rebuilt launcher runs the 80,754,896-byte
+  global `WowCN.exe`, the captured auth digest is the CN digest
+  (`cn_match=1`), and the client reaches the CN character list with **Enter
+  World** active. The post-auth receive sequence matches the CN client's
+  (89-byte first frame, then the ~3.8 KB character-list stream).
 - The launcher's stack scan is the same shape as the probe: enumerate threads,
   read the top 16 KiB of each stack, find the 16-byte global key, replace it
   with the CN key. The launcher already runs a refresh thread so threads created

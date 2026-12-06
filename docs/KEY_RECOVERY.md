@@ -292,6 +292,13 @@ global client captured a `CMSG_AUTH_SESSION` whose digest is the **CN** digest
 the `284b…` slot and replacing it with `5fcc…` before the proof — the same
 substitution that was verified in-world for 71263.
 
+On 12.1.7.71319 the launcher then reached the CN character list. The running
+process was the 80,754,896-byte global `WowCN.exe` (not the 104,280,784-byte
+CN client), the list showed CN realms, and the **Enter World** button was
+active. The post-auth receive sequence matched the CN client's: an 89-byte
+first frame, then the ~3.8 KB character-list stream. The launcher is working on
+71319 with the global client.
+
 The current launcher needs the global key only because it matches the 16-byte
 value on the stack. A future launcher can instead find the 80-byte
 `KeyData || key` SHA-512 input (KeyData is known at runtime) or hook the hash,

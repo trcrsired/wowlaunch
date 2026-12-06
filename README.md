@@ -12,8 +12,10 @@ no code page is modified, and the game's anti-cheat/protector is not disabled,
 faked, or bypassed.
 
 **Status:** verified in-world on live CN realms with the global x64 client
-(character loaded, world server accepted the auth session). The launcher also
-builds and runs natively on Windows on ARM and supports the native ARM64
+(character loaded, world server accepted the auth session). The same path is
+verified on `12.1.7.71319`: the global client reaches the CN character list
+with **Enter World** active, using the recovered 71319 global key. The launcher
+also builds and runs natively on Windows on ARM and supports the native ARM64
 client. Because no Windows ARM64 CN build key is published, the ARM64 path
 reuses the x64 CN key by default; `--build-key` overrides it.
 
