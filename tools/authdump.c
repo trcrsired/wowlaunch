@@ -152,14 +152,21 @@ static int g_patchkey = 0;
 static int g_stackkey = 0;
 static volatile int g_stackkey_stop = 0;
 static volatile unsigned long g_stackkey_patched = 0;
-static const unsigned char g_global_key[16] = {0x74,0x9c,0xe9,0xa4,0xec,0x5a,0x7f,0x39,0x9b,0x89,0xfc,0x03,0xd5,0x35,0x81,0xca};
-static const unsigned char g_cn_key[16]     = {0x2b,0xb9,0xdf,0xae,0x49,0xda,0x46,0x55,0x08,0x75,0x76,0xb0,0x6f,0x68,0xeb,0x91};
+// Version-specific values.  These defaults are the 12.1.7.71263 values; a
+// config file (AUTHD_CONFIG, or AUTHD_VERSION + authdump-<version>.cfg) can
+// override them without recompiling the probe.
+static unsigned char g_global_key[16] = {0x74,0x9c,0xe9,0xa4,0xec,0x5a,0x7f,0x39,0x9b,0x89,0xfc,0x03,0xd5,0x35,0x81,0xca};
+static unsigned char g_cn_key[16]     = {0x2b,0xb9,0xdf,0xae,0x49,0xda,0x46,0x55,0x08,0x75,0x76,0xb0,0x6f,0x68,0xeb,0x91};
+static int g_have_global_key = 1;
+static int g_have_cn_key = 1;
+static int g_have_auth_check_seed = 1;
+static char g_build[64] = "71263";
 static unsigned char g_out_seed[8];
 static int g_patch_out_seed = 0;
 static unsigned char g_sc[32];
 static int g_have_sc = 0;
 static int g_rewrite_digest = 0;
-static const unsigned char g_auth_check_seed[32] = {
+static unsigned char g_auth_check_seed[32] = {
     0xde,0x3a,0x2a,0x8e,0x6b,0x89,0x52,0x66,0x88,0x9d,0x7e,0x7a,0x77,0x1d,0x5d,0x1f,
     0x4e,0xd9,0x0c,0x23,0x9b,0xcd,0x0e,0xdc,0xd2,0xe8,0x04,0x3a,0x68,0x64,0xc7,0xb0};
 static __thread int busy = 0;
@@ -1414,11 +1421,105 @@ static ssize_t note_recv(int fd, void *buf, size_t len, size_t cap, int dir)
     return (ssize_t)len;
 }
 
+static int hex_nibble(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int parse_hex(const char *s, unsigned char *out, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        int hi = hex_nibble((unsigned char)s[i * 2]);
+        int lo = hex_nibble((unsigned char)s[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return 0;
+        out[i] = (unsigned char)((hi << 4) | lo);
+    }
+    return s[n * 2] == 0 || s[n * 2] == ' ' || s[n * 2] == '\t' ||
+           s[n * 2] == '\r' || s[n * 2] == '\n';
+}
+
+static char *trim(char *s)
+{
+    while (*s == ' ' || *s == '\t') s++;
+    char *e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
+        *--e = 0;
+    return s;
+}
+
+static int load_config_file(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[1024];
+    int loaded = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *p = trim(line);
+        if (!*p || *p == '#' || *p == ';') continue;
+        char *eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *key = trim(p);
+        char *value = trim(eq + 1);
+        if (!strcmp(key, "build")) {
+            snprintf(g_build, sizeof g_build, "%s", value);
+            loaded = 1;
+        } else if (!strcmp(key, "global_key")) {
+            if (parse_hex(value, g_global_key, 16)) { g_have_global_key = 1; loaded = 1; }
+            else fprintf(stderr, "authdump: bad global_key in %s\n", path);
+        } else if (!strcmp(key, "cn_key")) {
+            if (parse_hex(value, g_cn_key, 16)) { g_have_cn_key = 1; loaded = 1; }
+            else fprintf(stderr, "authdump: bad cn_key in %s\n", path);
+        } else if (!strcmp(key, "auth_check_seed")) {
+            if (parse_hex(value, g_auth_check_seed, 32)) { g_have_auth_check_seed = 1; loaded = 1; }
+            else fprintf(stderr, "authdump: bad auth_check_seed in %s\n", path);
+        }
+    }
+    fclose(f);
+    if (loaded)
+        fprintf(stderr, "authdump: config %s build=%s global=%d cn=%d seed=%d\n",
+                path, g_build, g_have_global_key, g_have_cn_key, g_have_auth_check_seed);
+    return loaded;
+}
+
+static void load_config(void)
+{
+    const char *cfg = getenv("AUTHD_CONFIG");
+    char path[1024];
+    if (cfg && *cfg) {
+        if (cfg[0] == '/' || (cfg[0] && cfg[1] == ':')) {
+            if (!load_config_file(cfg))
+                fprintf(stderr, "authdump: could not load config %s\n", cfg);
+            return;
+        }
+        if (load_config_file(cfg)) return;
+        snprintf(path, sizeof path, "%s/%s", g_out, cfg);
+        if (load_config_file(path)) return;
+        snprintf(path, sizeof path, "tools/%s", cfg);
+        if (load_config_file(path)) return;
+        fprintf(stderr, "authdump: could not load config %s\n", cfg);
+        return;
+    }
+    const char *ver = getenv("AUTHD_VERSION");
+    if (!ver || !*ver) return;
+    snprintf(path, sizeof path, "%s/authdump-%s.cfg", g_out, ver);
+    if (load_config_file(path)) return;
+    snprintf(path, sizeof path, "authdump-%s.cfg", ver);
+    if (load_config_file(path)) return;
+    snprintf(path, sizeof path, "tools/authdump-%s.cfg", ver);
+    if (load_config_file(path)) return;
+    fprintf(stderr, "authdump: no config for version %s (tried %s)\n", ver, path);
+}
+
 __attribute__((constructor))
 static void init(void)
 {
     const char *p = getenv("AUTHD_OUT");
     if (p && *p) snprintf(g_out, sizeof g_out, "%s", p);
+    load_config();
     const char *mm = getenv("AUTHD_MEM");
     if (mm) g_mem = atoi(mm);
     const char *st = getenv("AUTHD_STACK");

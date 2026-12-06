@@ -8,7 +8,7 @@ cd "$ROOT/tools"
 CC=${CC:-gcc}
 
 echo "building authdump.so"
-$CC -shared -fPIC -O2 -pthread -o authdump.so authdump.c -ldl
+$CC -shared -fPIC -O2 -pthread -o authdump.so authdump.c -ldl -lcrypto
 
 echo "building gtls_pid.so"
 if pkg-config --exists gnutls 2>/dev/null; then
