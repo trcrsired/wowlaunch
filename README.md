@@ -98,6 +98,48 @@ packaging decision that the protocol does not require.
 If the launcher is killed mid-run, the next `--global-on-cn` start detects the
 `WowCN.exe.wowlaunch-link` marker and restores the original binary.
 
+## Why Battle.net does not need to be running
+
+The Battle.net desktop app is a launcher, updater, and credential handoff. It is
+not a proxy for the game's network traffic. When it starts WoW it does two
+relevant things:
+
+1. writes the launch options to
+   `HKCU\Software\Blizzard Entertainment\Battle.net\Launch Options\WoW`
+   (`WEB_TOKEN`, `GAME_ACCOUNT`, `REGION`, `ACCOUNT_TS`, ...);
+2. starts the game with the equivalent of
+   `Wow.exe -launcherlogin -uid wow`.
+
+`-launcherlogin` tells the client to use the stored token instead of showing the
+login form. The client then opens its own TCP connections to the Battle.net
+login/gateway and the world server. The desktop app is not in that path, so it
+can be closed (or never started) once the token exists.
+
+`wowlaunch` performs the same handoff itself:
+
+- writes `SET portal "<region>"` to `WTF/Config.wtf` (last CVar wins);
+- reads the same registry launch-options key;
+- passes `-launcherlogin -uid <uid>` when `WEB_TOKEN` is present;
+- otherwise starts the client without `-launcherlogin`, so the client's own
+  login form appears;
+- starts `Wow.exe` (or the temporary `WowCN.exe` alias) with
+  `CreateProcessW`.
+
+So there are two ways to use it:
+
+- **Existing Battle.net session/token:** launch Battle.net once (or use the
+  token it already left in the registry), close it, then run `wowlaunch`. The
+  client authenticates with the stored token.
+- **In-game login:** run `wowlaunch --no-launcher-login` (or simply have no
+  `WEB_TOKEN` in the registry) and type the account credentials into the
+  client's own login form.
+
+The desktop app is still the official installer/updater and the easiest way to
+refresh the token. It is not required to be running while you play.
+
+`wowlaunch --check` reports whether it found a token (`token present` /
+`token absent`) and which launch mode it will use.
+
 ## Other regions
 
 `wowlaunch --region US|EU|KR|TW` starts the global `Wow.exe` directly and does
