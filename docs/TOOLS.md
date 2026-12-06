@@ -7,15 +7,21 @@ reproduced and audited.
 Most of them are Linux/Wine tools (`LD_PRELOAD` shims) built with `gcc`; the
 reference implementations are plain C.
 
+The per-build key recovery procedure is in [`KEY_RECOVERY.md`](KEY_RECOVERY.md).
+The two wrappers are `tools/capture_key.sh` (capture) and
+`tools/recover_key.sh` (offline search).
+
 ## Build
 
 ```sh
-gcc -shared -fPIC -O2 -pthread -o tools/authdump.so tools/authdump.c -ldl
+gcc -shared -fPIC -O2 -pthread -o tools/authdump.so tools/authdump.c -ldl -lcrypto
 gcc -shared -fPIC -O2 -pthread -o tools/gtls_pid.so tools/gtls_pid.c -ldl -lgnutls
 gcc -O3 -o tools/proofcalc tools/proofcalc.c -lcrypto
 gcc -O3 -pthread -o tools/keyfind tools/keyfind.c -lcrypto
 gcc -O3 -pthread -o tools/keyfind_dump tools/keyfind_dump.c -lcrypto
 ```
+
+`tools/build_tools.sh` does the same thing.
 
 `gnutls` may not be needed on systems where `gtls_pid.c` is built against a
 different TLS stack; check the source.
@@ -36,6 +42,9 @@ Useful environment variables:
 | `AUTHD_REWRITE_GLOBAL=1` | use the global key for the rewrite (control) |
 | `AUTHD_STACKKEY=1` | scan thread stacks for the global key and replace it with the CN key (the mechanism the launcher uses) |
 | `AUTHD_SIG=1` | sample the crypto routine with `SIGPROF` and dump its stack |
+| `AUTHD_SIGALL=1` | sample all threads and keep every sample (bounded by `AUTHD_SIGBUDGET`) |
+| `AUTHD_SIGFAST=0` | write a full `sigstack_<n>.bin` per sample (64-byte header, page, register buffers, XMM) instead of the one-page `sigstream.bin` |
+| `AUTHD_SIG_RANGES` | RIP ranges for the sampler; use `0x0-0xffffffffffffffff` for key capture |
 | `AUTHD_CHAL`, `AUTHD_CHAL2`, `AUTHD_CHALOFF`, `AUTHD_CHALTAIL`, `AUTHD_SEED16`, `AUTHD_CHALN` | chosen-challenge oracle |
 | `AUTHD_ZERODIGEST=1` | zero the digest (control: server rejects) |
 | `AUTHD_DOSVAL=N` | override the `dosResponse` field |
@@ -94,16 +103,47 @@ For CN build `12.1.7.71263`, `buildKey` is
 `2bb9dfae49da4655087576b06f68eb91`. The tool prints the 24-byte digest, the
 40-byte session key, and the 32-byte encryption key.
 
+## `capture_key.sh` and `recover_key.sh`
+
+One-command key recovery (see [`KEY_RECOVERY.md`](KEY_RECOVERY.md) for the full
+runbook):
+
+```sh
+# capture the reference client, then search its stacks
+tools/capture_key.sh --version 71319 \
+  --gamedir "/path/to/_retail_" --exe Wow.exe --variant cn \
+  -- -launcherlogin -uid wow
+
+# or search an existing capture
+tools/recover_key.sh --config tools/authdump-71319.cfg \
+  --field cn_key /tmp/authdump-71319-cn
+```
+
+`capture_key.sh` sets `AUTHD_SIGALL=1` with an all-range RIP filter, enables the
+read-only connection-object scan (`AUTHD_REWRITE_DIGEST=1`
+`AUTHD_KEEP_DIGEST=1`) so `conn_*.bin` exists for verification, and clears
+`AUTHD_STACKKEY`/`AUTHD_PATCHSTACK` so a previous substitution cannot
+contaminate the capture. Pass `--full` for per-sample `sigstack_*.bin` files
+instead of the faster `sigstream.bin`, and `--burst N` to make the client
+compute up to 256 proofs per read. `recover_key.sh` tries every candidate image,
+uses byte granularity by default, and refuses to record a key that is just the
+configured `cn_key` from an injected capture.
+
 ## `keyfind.c` / `keyfind_dump.c`
 
-Scan an image or an `authdump` for a 16-byte build key. The known keys are:
+Scan an image or an `authdump` for a 16-byte build key. A key can start at any
+offset, so the default is byte granularity (`step=1`). The tool aligns its
+per-thread chunks; older versions scanned `chunk_start + k*step` and could
+report "not found" for a key that was present when `step` was greater than 1.
+
+The key registry is [`build-keys.tsv`](build-keys.tsv):
 
 ```text
-build   region  key
-71263   CN      2bb9dfae49da4655087576b06f68eb91
-71263   global  749ce9a4ec5a7f399b89fc03d53581ca
-71319   CN      5fcc3bc1e9d94e70fd734df56b00f9ac
-71319   global  not recovered yet
+build   variant  key
+71263   CN       2bb9dfae49da4655087576b06f68eb91
+71263   global   749ce9a4ec5a7f399b89fc03d53581ca
+71319   CN       5fcc3bc1e9d94e70fd734df56b00f9ac
+71319   global   not recovered yet
 ```
 
 `keyfind_dump` additionally checks the HMAC message length (96 bytes) and can

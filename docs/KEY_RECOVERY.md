@@ -1,0 +1,408 @@
+# Build-key recovery runbook
+
+This is the reproducible procedure for the per-build world-auth key. It exists
+so a minor build update does **not** restart the reverse engineering from
+scratch.
+
+The procedure below is proven: it is exactly how the `12.1.7.71319` CN key
+(`5fcc3bc1e9d94e70fd734df56b00f9ac`) was recovered, and it is re-verified by
+`tools/recover_key.sh` against the saved capture in `auth71319sig5`.
+
+Known values live in [`build-keys.tsv`](build-keys.tsv). The launcher defaults
+are in `src/main.cc`; per-build capture values are in
+`tools/authdump-<build>.cfg`.
+
+## TL;DR
+
+```sh
+# 1. build the probe and helpers
+tools/build_tools.sh
+
+# 2. capture the reference (CN) client under SIGALL sampling
+tools/capture_key.sh --version 71319 \
+  --gamedir "/path/to/_retail_" --exe Wow.exe --variant cn \
+  -- -launcherlogin -uid wow
+
+# 3. capture_key.sh runs recover_key.sh automatically. To persist:
+tools/recover_key.sh --config tools/authdump-71319.cfg \
+  --field cn_key --update-config /tmp/authdump-71319-cn
+
+# 4. global variant (see "Global key" below)
+tools/capture_key.sh --version 71319 \
+  --gamedir "/path/to/_retail_" --exe WowCN.exe --variant global \
+  -- -launcherlogin -uid wow
+```
+
+## What never changes
+
+These were identical on `12.1.7.71263` and `12.1.7.71319` and are the reason a
+new build needs only a new key, not a new investigation.
+
+### Formula
+
+```text
+KeyData  = clientSecret[32] || JoinSecret[32]           (64 bytes)
+buildKey = per-build / per-variant 16-byte key
+digestKey = SHA512(KeyData || buildKey)
+digest    = HMAC-SHA512(digestKey,
+                        localChallenge || serverChallenge || AuthCheckSeed)[0:24]
+```
+
+`KeyData` comes from the session ticket, not from the executable. Build keys are
+16 bytes and are selected by build + region variant + platform + arch + type.
+
+### AuthCheckSeed
+
+```text
+de3a2a8e6b895266889d7e7a771d5d1f4ed90c239bcd0edcd2e8043a6864c7b0
+```
+
+This is a client constant, not a per-build value. It reproduced the CN digest
+on both 71263 and 71319. Do not spend time re-deriving it; if a captured CN
+digest matches this seed and the CN key, both are correct.
+
+### Wire and memory layout
+
+`CMSG_AUTH_SESSION` (offsets are from the start of the packet as passed to
+`send`):
+
+```text
++0x00  header
++0x28  localChallenge[32]
++0x48  digest[24]          <-- the bytes recover_key.sh compares
+```
+
+Connection object (stride `0x148`):
+
+```text
++0x008  KeyData[64] = clientSecret || JoinSecret
++0x231  localChallenge[32]
++0x251  serverChallenge[32]
++0x048  sessionKey[40]
++0x271  encryptionKey[32]
+```
+
+`authdump` writes exactly these values to `conn_keydata.bin`, `conn_lc.bin`, and
+`conn_sc.bin`, so the offline search uses the same bytes the client used.
+
+### Where the key appears
+
+During the proof the 16-byte key is a local on the stack of the thread that
+computes the proof. In the 71319 CN capture it is at **stack offset `0x630`
+from the sampled `rsp` page**:
+
+- full `sigstack_<n>.bin` (64-byte header): file offset `0x670`;
+- fast `sigstream.bin` record (`rip` + `rsp` + page): offset `0x640`.
+
+It is not present in a stack dump taken at `send` time: by then the proof is
+finished. It must be captured *during* the proof, which is what SIGALL sampling
+does. The fast stream is the default because it can take enough samples to hit
+the short window; `--full` switches to the larger per-sample dumps.
+
+A fresh 71319 CN re-capture with the defaults (fast stream, all threads,
+`AUTHD_SIGSTOP=0`) produced 24,224 samples across 88 stack regions; the key was
+present and `recover_key.sh` found it at `sigstream.bin` offset `0x3574db0`.
+Pinning signals to the challenge/send thread (`--target`) produced 7,502 samples
+and **no** key, so the proof is not reliably on that thread; leave the all-thread
+default alone.
+
+## What changes per build
+
+| item | how to get it |
+| --- | --- |
+| build number | `tools/ngdp.py versions` |
+| CN/global binaries | `tools/ngdp.py download` with install-manifest tags (`CN`, `US`) |
+| CN key | capture the **CN** client (below) |
+| global key | capture the **global** client (below) |
+| capture code ranges | only needed for the optional RIP filter; key capture uses all ranges |
+
+Nothing else has needed to change so far. The proof is still SHA-512/HMAC-SHA512
+with the same packet and connection-object layout.
+
+## Step-by-step: CN key (proven)
+
+### 1. Fetch the build
+
+```sh
+tools/ngdp.py versions
+tools/ngdp.py list --name Wow
+```
+
+For 71319 all regions resolve to the same build and the install manifest carries
+two `Wow.exe` entries: tag `CN` (the CN client) and tag `US` (the global
+client). Download the variant you need:
+
+```sh
+tools/ngdp.py download --name Wow.exe --exact \
+  --tag Windows --tag x86_64 --tag CN -o WowCN.exe
+tools/ngdp.py download --name Wow.exe --exact \
+  --tag Windows --tag x86_64 --tag US -o Wow-global.exe
+```
+
+On a working install, `_retail_/Wow.exe` is the CN client and the global copy is
+whatever name you gave it. The CN client is monolithic (~104 MB for 71319); the
+global client imports only `Wow_loader.dll` and is smaller (~81 MB).
+
+### 2. Create the config
+
+`tools/capture_key.sh` creates `tools/authdump-<build>.cfg` if it is missing.
+The only values that matter for capture are:
+
+```ini
+build=71319
+global_key=          # fill after recovery
+cn_key=              # fill after recovery
+auth_check_seed=de3a2a8e6b895266889d7e7a771d5d1f4ed90c239bcd0edcd2e8043a6864c7b0
+sig_ranges=0x0-0xffffffffffffffff
+```
+
+Keys may be wrong or empty; they are not used to capture. They are used to warn
+about injected captures and to update the file.
+
+### 3. Capture the CN client
+
+```sh
+export DISPLAY=:0 XAUTHORITY=/path/to/Xauthority   # if not already set
+tools/capture_key.sh --version 71319 \
+  --gamedir "/run/media/.../World of Warcraft/_retail_" \
+  --exe Wow.exe --variant cn --timeout 90 \
+  -- -launcherlogin -uid wow
+```
+
+What it sets:
+
+```text
+AUTHD_SIG=1
+AUTHD_SIGALL=1
+AUTHD_SIGFAST=1                  # fast one-page sigstream; --full sets 0
+AUTHD_SIG_TARGET=1               # signals go to the challenge/send thread
+AUTHD_SIGSTOP=0                  # keep sampling after the first send
+AUTHD_SIGBUDGET=100000
+AUTHD_SIG_RANGES=0x0-0xffffffffffffffff
+AUTHD_REWRITE_DIGEST=1           # read-only scan, saves conn_*.bin
+AUTHD_KEEP_DIGEST=1              # do not modify the packet
+AUTHD_JSONSCAN=1
+AUTHD_CONFIG=tools/authdump-<build>.cfg
+```
+
+and it explicitly clears `AUTHD_STACKKEY`, `AUTHD_PATCHSTACK`,
+`AUTHD_PATCHKEY`, and `AUTHD_REWRITE_GLOBAL` so a previous experiment cannot
+contaminate the capture.
+
+A successful run writes:
+
+```text
+auth.bin            the outgoing packet (original)
+conn_keydata.bin    KeyData[64]
+conn_lc.bin         localChallenge[32]
+conn_sc.bin         serverChallenge[32]
+sigstream.bin       rip + rsp + one stack page per sample
+```
+
+or `sigstack_0.bin ...` with `--full`.
+
+The reference client computes its proof quickly but does not mask the sampling
+signal, so the proof window is reachable. If the default capture misses, add
+`--burst 128`: the probe appends challenge frames inside one `recv()`, so the
+client computes 128 proofs back to back and the sampler has 128 chances to land
+in the window instead of one.
+
+### 4. Recover and verify
+
+`capture_key.sh` calls this automatically; run it by hand to persist:
+
+```sh
+tools/recover_key.sh --config tools/authdump-71319.cfg \
+  --field cn_key --update-config /tmp/authdump-71319-cn
+```
+
+Expected output (from the saved 71319 CN capture):
+
+```text
+recover: trying .../recover-sigstacks.img (10016032 bytes), step=1
+HIT off=0x741980 rev=0 key=5fcc3bc1e9d94e70fd734df56b00f9ac
+found
+recover: build key = 5fcc3bc1e9d94e70fd734df56b00f9ac
+```
+
+The `HIT` means the key reproduced the digest in that capture's `auth.bin` for
+that capture's `KeyData`, challenges, and seed. That is the verification; no
+server round trip is needed.
+
+### 5. Use it
+
+Update the launcher default in `src/main.cc` and record the value in
+`docs/build-keys.tsv`. `--build-key` still overrides at runtime.
+
+## Global key
+
+The global client is the one the launcher actually runs on CN, so its key is
+needed for the launcher's stack substitution (it replaces the global key with
+the CN key before the proof).
+
+Capture it the same way, under the CN program name so it gets a CN realm ticket:
+
+```sh
+tools/capture_key.sh --version 71319 \
+  --gamedir "/run/media/.../World of Warcraft/_retail_" \
+  --exe WowCN.exe --variant global --timeout 90 --burst 128 \
+  -- -launcherlogin -uid wow
+```
+
+For 71319 this did **not** yield the global key: the global client reaches the
+CN world server and computes a digest, but sampling never lands in the proof
+window. Do not reinterpret a failed search as a bad capture; check the points in
+"Pitfalls", then use the deterministic hook below.
+
+The current launcher needs the global key only because it matches the 16-byte
+value on the stack. A future launcher can instead find the 80-byte
+`KeyData || key` SHA-512 input (KeyData is known at runtime) or hook the hash,
+and then the global key is not needed at all.
+
+## Deterministic fallback: hook the hash
+
+Use this when the client masks the sampling signal or the proof runs on a thread
+the sampler cannot reach.
+
+The 71319 global `Wow.exe` contains its own SHA-512 implementation: the K table
+is at RVA `0x3b78490` (second copy `0x3f1da40`) and the IV at `0x3ec4780` /
+`0x3f1da00`. `wow_loader.dll` imports only `BCryptCloseAlgorithmProvider` from
+`bcrypt.dll` and has no `BCrypt*Hash*` strings, so hooking bcrypt is not
+available on this build.
+
+Approach:
+
+1. Find the compression function by locating the code that loads the K-table
+   address (RIP-relative `lea`/`mov`). For 71319 a naive scan found no reference,
+   so disassemble around the `.rdata` consumers instead of relying on the K
+   table being referenced directly; the table may be passed through a data
+   pointer or an obfuscated dispatcher.
+2. Set a breakpoint at the hash input site (or at the compression function) and
+   dump the argument registers (RCX/RDX/RSI/RDI/R8/R9) plus 256 bytes at each.
+   The SHA-512 input is 80 bytes: 64 bytes of `KeyData` followed by the 16-byte
+   key.
+3. Under Wine use `winedbg --gdb` or attach `gdb` to the Wine process. This is a
+   diagnostic hook, not a launcher change; the launcher remains data-only.
+
+Alternative for a build that moves the proof back to `bcrypt.dll`: patch the
+loaded module's IAT entry for `BCryptHash` / `BCryptHashData` (a data write, no
+code patch) and log the input buffer. That is the cleanest hook if it exists.
+
+### Hardware watchpoint on KeyData
+
+This is the most robust fallback and does not depend on timing, signal masks, or
+knowing the key. It works on any build because `KeyData` is known at runtime.
+
+1. Find the connection object exactly as `authdump` does: scan writable memory
+   for the real `serverChallenge`, then require `localChallenge` at `+0x231`
+   and `serverChallenge` at `+0x251`. `KeyData` is at `+0x008`.
+2. After the challenge is stored, set a hardware **read** watchpoint (x86 debug
+   register `DR0`..`DR3`) on the first 8 bytes of `KeyData`, for the auth
+   thread. Use `ptrace` from a sibling process, or a read-only `mprotect` trap on
+   the page containing `KeyData` if you prefer a signal-based trap.
+3. The first read of `KeyData` by the proof code is the SHA-512 input. At the
+   trap, read 80 bytes starting at `KeyData`; the last 16 bytes are the build
+   key (`KeyData || key`). Verify the candidate with the same HMAC as
+   `keyfind`; ignore other reads (session-key derivation also touches
+   `KeyData`).
+4. Restore the page / clear the watchpoint and let the client continue.
+
+The send-time 1.2 GB memory dump does **not** help: by then the 80-byte buffer
+has been wiped or reused, and only the four `KeyData` copies remain, none with
+the key next to them.
+
+## Pitfalls that cost a full day each
+
+1. **`AUTHD_STACKKEY=1` contaminates a capture.** It overwrites the real key
+   with `cn_key`. The `5fcc…` found at `0x9c0` in
+   `global71319cap2/3/4/stackmem.bin` is the injected value, not a recovered
+   global key. Always capture with the substitution variables unset.
+2. **A `stackmem.bin` taken at send time has no key.** The CN reference
+   `auth71319/stackmem.bin` does not contain `5fcc…`; the key only exists during
+   the proof. Use sampled `sigstack_*.bin`, not the send-time stack dump.
+3. **The fast stream and the full dump are different files.** The probe
+   defaults to `AUTHD_SIGFAST=1`, which appends `rip + rsp + one page` to
+   `sigstream.bin`. `--full` (or `AUTHD_SIGFAST=0`) writes a
+   `sigstack_<n>.bin` per sample with the header, register-pointed buffers, and
+   XMM state. Both contain the stack page; the fast stream can take far more
+   samples, which is what the short proof window needs.
+4. **`keyfind` step residue.** The old `keyfind` split the image into 16 chunks
+   and each thread scanned `chunk_start + k*step`. With `step=8`, only one
+   residue class per chunk was tested; a key that was present could be reported
+   "not found". `keyfind` now aligns chunks and defaults to `step=1`. Keep
+   `step=1` unless you know the capture is aligned.
+5. **The old `recover_key.sh` stripped 24 bytes, but `sigstack_*.bin` has a
+   64-byte header.** Harmless for a linear scan, wrong for anything that maps
+   file offsets; fixed.
+6. **RIP range filters leak modules.** The global `.text` r-x mapping is only
+   32 MB, but `sig_ranges=0x1000-0x4400000` matched `wined3d.dll` at
+   `base+0x3b970b2` (68 MB above the exe base). For key capture use
+   `0x0-0xffffffffffffffff`.
+7. **Never mix capture files.** `conn_keydata.bin`, `conn_lc.bin`,
+   `conn_sc.bin`, and `auth.bin` must come from the same send. `recover_key.sh`
+   reads them from one directory for that reason.
+8. **The seed is constant; the key is not.** A digest match proves seed + key +
+   KeyData + challenges together. If the CN reference capture matches with the
+   configured seed, the seed is fine; do not re-derive it.
+9. **Auth result codes are not success.** `0x800000F3` (WOW51900243) is the
+   71319 global client's rejection before substitution. Rewriting the wire
+   digest with the CN key changes it to `0x800000E2` (WOW51900226) — still a
+   rejection, not a login. A successful response is the auth-OK shape, not
+   either of these.
+10. **Signal sampling is probabilistic and easy to dilute.** One sample rarely
+    lands in a microsecond proof. The reference capture worked because it kept
+    thousands of samples. The sampler round-robins across every process thread;
+    that is the default because the proof is not reliably on the challenge/send
+    thread (`--target` pins to that thread and missed the key in a 7,502-sample
+    test). `AUTHD_SIGSTOP=0` keeps sampling after the first send, which matters
+    for `--burst`. If you see zero samples, the auth did not run; if you see many
+    but no key, the proof was masked or on another thread. Use `--burst 128` to
+    make the client compute many proofs back to back (up to 256 frames per
+    read).
+
+## Registry
+
+See [`build-keys.tsv`](build-keys.tsv). The AuthCheckSeed is the same for every
+row:
+
+```text
+de3a2a8e6b895266889d7e7a771d5d1f4ed90c239bcd0edcd2e8043a6864c7b0
+```
+
+## Next-build checklist
+
+```sh
+build=NNNNN
+gamedir="/path/to/_retail_"
+
+# 1. binaries
+tools/ngdp.py versions
+tools/ngdp.py list --name Wow
+tools/ngdp.py download --name Wow.exe --exact \
+  --tag Windows --tag x86_64 --tag CN -o WowCN.exe
+tools/ngdp.py download --name Wow.exe --exact \
+  --tag Windows --tag x86_64 --tag US -o Wow-global.exe
+
+# 2. CN reference capture (creates tools/authdump-$build.cfg if missing)
+tools/capture_key.sh --version "$build" --gamedir "$gamedir" \
+  --exe Wow.exe --variant cn -- -launcherlogin -uid wow
+
+# 3. persist the CN key
+tools/recover_key.sh --config "tools/authdump-$build.cfg" \
+  --field cn_key --update-config "${TMPDIR:-/tmp}/authdump-$build-cn"
+
+# 4. global capture
+tools/capture_key.sh --version "$build" --gamedir "$gamedir" \
+  --exe WowCN.exe --variant global -- -launcherlogin -uid wow
+# if keyfind fails: add --burst 256, then use the hash hook
+
+# 5. persist the global key (if found)
+tools/recover_key.sh --config "tools/authdump-$build.cfg" \
+  --field global_key --update-config "${TMPDIR:-/tmp}/authdump-$build-global"
+
+# 6. commit
+$EDITOR src/main.cc docs/build-keys.tsv AGENTS.md
+```
+
+Do not guess keys or reuse the previous build's key. A wrong key fails
+identically to a missing one, and the failure code does not tell them apart.

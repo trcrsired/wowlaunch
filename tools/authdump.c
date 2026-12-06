@@ -133,9 +133,14 @@ static volatile int g_sig_hit = 0;
 static volatile unsigned long g_sig_count = 0;
 static int g_sig_all = 0;
 static int g_sig_now = 0;
+static int g_sig_target = 0;
 static int g_sig_budget = 200;
 static volatile unsigned long g_sig_dumped = 0;
 static volatile unsigned long g_sig_patched = 0;
+static volatile int g_sig_stop = 0;
+static int g_sig_stop_send = 1;
+static int g_sig_stream_fd = -1;
+static int g_sig_fast = 1;
 static int g_patchstack = 0;
 static char g_sig_path[512];
 static unsigned long long g_sig_bases[16];
@@ -673,6 +678,17 @@ static void sig_sample(int sig, siginfo_t *si, void *vp)
         if (!in) return;
         unsigned long idx = __sync_fetch_and_add(&g_sig_dumped, 1);
         if (idx >= (unsigned long)g_sig_budget) return;
+        if (g_sig_fast && g_sig_stream_fd >= 0) {
+            // Hot path: one stack page plus rsp, appended to a single file.
+            // No open/pread/close per sample, so this can keep up with a
+            // sub-millisecond proof computation.
+            unsigned char rec[8 + 8 + 4096];
+            memcpy(rec, &rip, 8);
+            memcpy(rec + 8, &rsp, 8);
+            memcpy(rec + 16, (void *)(rsp & ~0xfffULL), 4096);
+            syscall(SYS_write, g_sig_stream_fd, rec, sizeof rec);
+            return;
+        }
         unsigned long long rax = (unsigned long long)uc->uc_mcontext.gregs[REG_RAX];
         unsigned long long rbx = (unsigned long long)uc->uc_mcontext.gregs[REG_RBX];
         unsigned long long rcx = (unsigned long long)uc->uc_mcontext.gregs[REG_RCX];
@@ -817,14 +833,24 @@ static void *sig_sender(void *arg)
             unsigned long long s = 0, e = 0, off = 0;
             char perms[8] = {0}, name[256] = {0};
             int got = sscanf(line, "%llx-%llx %7s %llx %*s %*s %255[^\n]", &s, &e, perms, &off, name);
-            if (got >= 4 && perms[0] == 'r' && perms[2] == 'x' && off == 0 &&
-                strstr(name, "wine-mapping") && (e - s) >= 0x1000000 && g_sig_nbases < 16)
+            // Any large executable mapping can be the game image.  Older
+            // builds were mapped from a memfd ("wine-mapping") at offset 0; a
+            // copied WowCN.exe is backed by a normal file and Wine maps its
+            // .text section at the section's file offset, so neither the name
+            // nor a zero offset can be required.
+            (void)off;
+            if (got >= 4 && perms[0] == 'r' && perms[2] == 'x' &&
+                (e - s) >= 0x2000000 && g_sig_nbases < 16)
                 g_sig_bases[g_sig_nbases++] = s;
             if (!nl) break;
             line = nl + 1;
         }
     }
     g_sig_ready = 1;
+    fprintf(stderr, "authdump: sig bases=%d", g_sig_nbases);
+    for (int bi = 0; bi < g_sig_nbases; bi++)
+        fprintf(stderr, " %#llx", g_sig_bases[bi]);
+    fprintf(stderr, "\n");
     int tids[512]; int ntids = 0;
     {
         int tfd = raw_open("/proc/self/task", O_RDONLY | O_DIRECTORY, 0);
@@ -844,9 +870,14 @@ static void *sig_sender(void *arg)
         }
     }
     if (!ntids) { tids[0] = tid; ntids = 1; }
+    // The proof runs on the thread that received the challenge and calls
+    // send().  Round-robin delivery across every thread dilutes the sampler by
+    // the process thread count; AUTHD_SIG_TARGET=1 pins delivery to this
+    // thread.  Fall back to all threads when the proof may be elsewhere.
+    if (g_sig_target) { tids[0] = tid; ntids = 1; }
     struct timespec t0, tn;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (long i = 0; !g_sig_hit &&
+    for (long i = 0; !g_sig_hit && !g_sig_stop &&
                     (!g_sig_all || g_sig_dumped < (unsigned long)g_sig_budget); i++) {
         syscall(SYS_tgkill, pid, tids[i % ntids], g_sig_signal);
         if ((i & 0xffff) == 0) {
@@ -865,6 +896,10 @@ static void start_sig(void)
     if (!g_sig_on || g_sig_started) return;
     g_sig_started = 1;
     snprintf(g_sig_path, sizeof g_sig_path, "%s/sigstack.bin", g_out);
+    if (g_sig_all) {
+        snprintf(g_sig_path, sizeof g_sig_path, "%s/sigstream.bin", g_out);
+        g_sig_stream_fd = raw_open(g_sig_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+    }
     g_sig_signal = g_sig_now ? SIGUSR1 : SIGPROF;
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -1005,7 +1040,7 @@ static ssize_t do_send(int fd, const void *buf, size_t len, int flags,
                        ssize_t (*real)(int, const void *, size_t, int))
 {
     int const n = g_auth_count++;
-    if (n == 0) g_auth_fd = fd;
+    if (n == 0) { g_auth_fd = fd; if (g_sig_stop_send) g_sig_stop = 1; }
     {
         char peer[64] = {0};
         struct sockaddr_storage ss;
@@ -1438,6 +1473,21 @@ static void patch_buildkey(void)
     fprintf(stderr, "patchkey: %d occurrence(s)\n", count);
 }
 
+// Busy-wait, ignoring signal interruptions.  Used to let the sampler thread
+// start firing before returning the challenge to the client, otherwise the
+// client can compute the whole proof before the first signal arrives.
+static void spin_us(unsigned long us)
+{
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (;;) {
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        long long d = (long long)(b.tv_sec - a.tv_sec) * 1000000000LL +
+                      (long long)(b.tv_nsec - a.tv_nsec);
+        if (d >= (long long)us * 1000LL) break;
+    }
+}
+
 static ssize_t note_recv(int fd, void *buf, size_t len, size_t cap, int dir)
 {
     if (g_modfirst && !g_mod_dumped) {
@@ -1476,6 +1526,9 @@ static ssize_t note_recv(int fd, void *buf, size_t len, size_t cap, int dir)
         if (g_patchkey) patch_buildkey();
         start_poll();
         start_sig();
+        // Let the sampler thread parse maps and begin delivering signals
+        // before the client is allowed to compute the proof.
+        if (g_sig_all) spin_us(20000);
         if (g_stack) dump_stack("chal");
         {
             void (*rng_fill_now)(void) =
@@ -1696,6 +1749,17 @@ static void init(void)
     if (sn) g_sig_now = atoi(sn);
     const char *sb = getenv("AUTHD_SIGBUDGET");
     if (sb) g_sig_budget = atoi(sb);
+    // AUTHD_SIGFAST=0 writes a full sigstack_<n>.bin per sample (64-byte
+    // header + stack page + register-pointed buffers + XMM).  The fast path
+    // appends only rip/rsp/one page to sigstream.bin.  Use the full dumps when
+    // recovering a key: the sample that contains the build key is easier to
+    // inspect and to reproduce.
+    const char *sf = getenv("AUTHD_SIGFAST");
+    if (sf) g_sig_fast = atoi(sf);
+    const char *ss = getenv("AUTHD_SIGSTOP");
+    if (ss) g_sig_stop_send = atoi(ss);
+    const char *stg = getenv("AUTHD_SIG_TARGET");
+    if (stg) g_sig_target = atoi(stg);
     const char *mf = getenv("AUTHD_MODFIRST");
     if (mf) g_modfirst = atoi(mf);
     const char *uu = getenv("AUTHD_U64");

@@ -7,21 +7,34 @@ interactive console session.
 
 ## Current state
 
+- **Read [`docs/KEY_RECOVERY.md`](docs/KEY_RECOVERY.md) before recovering a
+  key.** It records the proven procedure, the constant AuthCheckSeed, the stack
+  offset, and the traps that wasted time. The one-command path is
+  `tools/capture_key.sh` + `tools/recover_key.sh`.
 - The WOA install has moved to **12.1.7.71319** (CN branch, build config
   `b4ffa2b837987b0fd448e0fcf2c1174b`). The `.build.info` now lists
   `Alternate Windows arm64 CN`, so the native ARM64 client may finally be the
   official CN ARM64 build. Try launching it directly from Battle.net first.
 - The **71319 CN x64 key is now known**:
-  `5fcc3bc1e9d94e70fd734df56b00f9ac`. It was recovered with
-  `authdump`/`keyfind` by sampling the whole `.text` range
-  (`sig_ranges=0x1000-0x4400000`) with `AUTHD_SIGALL=1`; see
-  `tools/authdump-71319.cfg`. The default CN key in `src/main.cc` is this 71319
-  key; use `--build-key` for 71263.
+  `5fcc3bc1e9d94e70fd734df56b00f9ac`. It was recovered from full SIGALL stack
+  dumps (`AUTHD_SIG=1 AUTHD_SIGALL=1 AUTHD_SIGFAST=0`, all RIP ranges), then
+  `keyfind`; the key sits at stack offset `0x630` from the sampled `rsp` page.
+  The saved capture `auth71319sig5` reproduces it with
+  `tools/recover_key.sh`. `tools/authdump-71319.cfg` records the CN key; the
+  default in `src/main.cc` is this 71319 key.
+- `AuthCheckSeed` is constant:
+  `de3a2a8e6b895266889d7e7a771d5d1f4ed90c239bcd0edcd2e8043a6864c7b0` (verified
+  on 71263 and 71319). Only the 16-byte build key changes per build.
+- `keyfind` now defaults to byte granularity and aligns its thread chunks. The
+  old `chunk_start + k*step` scan missed keys that were present when `step` was
+  greater than 1.
 - The 71319 **global** key is still unknown (the 71263 global key is
   `749ce9a4ec5a7f399b89fc03d53581ca`). The stack scan looks for the global key,
   so a 71319 global client needs its own global key once recovered. The global
   `Wow.exe` can be fetched from the CDN (see below) and has PDB `Wow.pdb`
-  (GUID `6d0c8cb09396eb439adebd9595032aa4`, age 1).
+  (GUID `6d0c8cb09396eb439adebd9595032aa4`, age 1). Capture with
+  `tools/capture_key.sh --variant global --exe WowCN.exe`; if sampling still
+  misses, use the deterministic hash hook described in the runbook.
 - Launcher source: `src/main.cc`.
 - Product type is found at runtime: read the target PE sections and scan the
   writable `.data` section for `WoW\0` (`0x00576F57`), then write `WoWC`

@@ -17,6 +17,11 @@ builds and runs natively on Windows on ARM and supports the native ARM64
 client. Because no Windows ARM64 CN build key is published, the ARM64 path
 reuses the x64 CN key by default; `--build-key` overrides it.
 
+The per-build key procedure and the current registry are in
+[`docs/KEY_RECOVERY.md`](docs/KEY_RECOVERY.md) and
+[`docs/build-keys.tsv`](docs/build-keys.tsv). A new minor build normally needs
+only `tools/capture_key.sh` + `tools/recover_key.sh`, not a new investigation.
+
 ## Why this exists
 
 Battle.net normally refuses to start the global client on a CN realm, and the

@@ -4,6 +4,10 @@ This document is the technical record behind `wowlaunch`. It covers retail
 build `12.1.7.71263` (x64). Everything here was derived from the official
 client and captured traffic.
 
+For recovering the per-build key itself, the constant AuthCheckSeed, and the
+one-command capture/search tools, see [`KEY_RECOVERY.md`](KEY_RECOVERY.md) and
+[`build-keys.tsv`](build-keys.tsv).
+
 ## Summary
 
 The CN world server accepts the global client when:
