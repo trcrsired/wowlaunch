@@ -1,0 +1,96 @@
+# Working on wowlaunch on Windows on ARM
+
+This checkout is on the Windows-on-ARM machine, so the native ARM64 client can
+be tested directly. Do not try to run the game from an SSH/session-0 shell; the
+client exits before it finishes initializing there. OpenCode is running in the
+interactive console session.
+
+## Current state
+
+- Launcher source: `src/main.cc`.
+- Product type is found at runtime: read the target PE sections and scan the
+  writable `.data` section for `WoW\0` (`0x00576F57`), then write `WoWC`
+  (`0x576F5743`). No ARM64 RVA is needed.
+- The CN build key is per platform/arch/type. No Windows ARM64 CN key is
+  published, so the launcher uses the x64 CN key by default. `--build-key HEX`
+  overrides it.
+- The x64 CN key is `2bb9dfae49da4655087576b06f68eb91`.
+- The x64 product-type RVA reference is `0x6D51DE8`; the runtime scan finds it
+  on x64 and finds the ARM64 address automatically.
+
+## WOA paths
+
+- Game directory:
+  `C:\Program Files (x86)\World of Warcraft\_retail_`
+- Native client: `Wow-ARM64.exe` (79,247,568 bytes, PE machine `0xAA64`).
+- The machine has a stored CN `WEB_TOKEN` and launch options under
+  `HKCU\Software\Blizzard Entertainment\Battle.net\Launch Options\WoW`.
+- `WTF/Config.wtf` already has `SET portal "CN"`.
+- fast_io checkout: `C:\Users\unlvs\libraries\fast_io`.
+- Windows MSVC sysroot/toolchain:
+  `C:\Users\unlvs\toolchains\windows-msvc-sysroot`.
+- `herbceptions.dll` is in
+  `C:\Users\unlvs\toolchains\windows-msvc-sysroot\bin\aarch64-unknown-windows-msvc`
+  and may need to be copied next to a launcher/probe run from somewhere else.
+
+## Build on WOA
+
+The repo's `build.sh` is a POSIX script. On Windows use clang directly with the
+ARM64 MSVC config from the local toolchain, or run the same command from Git
+Bash. The exact config path depends on the toolchain layout; inspect
+`C:\Users\unlvs\cfgs` (or wherever `aarch64-windows-msvc.cfg` lives) before
+building.
+
+## Test commands
+
+Check the selected client without launching:
+
+```bat
+wowlaunch_arm64.exe --check --region CN --global-on-cn ^
+  --exe Wow-ARM64.exe --cn-exe Wow-ARM64.exe
+```
+
+Launch the native ARM64 client on CN:
+
+```bat
+wowlaunch_arm64.exe --region CN --global-on-cn ^
+  --exe Wow-ARM64.exe --cn-exe Wow-ARM64.exe
+```
+
+If a different CN build key is known:
+
+```bat
+wowlaunch_arm64.exe --region CN --global-on-cn ^
+  --exe Wow-ARM64.exe --cn-exe Wow-ARM64.exe ^
+  --build-key 00112233445566778899aabbccddeeff
+```
+
+Keep the launcher running until the character screen is reached. It patches
+the product type and substitutes the world-auth key on the auth thread.
+
+## What to verify
+
+1. The launcher prints `CN product type located at <addr> (<n> candidate(s) in
+   .data)` if the client reports `WoW`. If it prints "already reports the WoWC
+   product type", only the key substitution is needed.
+2. On the auth thread, the launcher prints how many stack slots were patched.
+3. Reaching the character screen / world on a live CN realm confirms the key
+   fallback works on native ARM64.
+
+If the login still fails with `WOW51900243`, the x64 CN key is wrong for that
+ARM64 build. Do not guess random keys; a different key can be supplied with
+`--build-key` once it is extracted from a working client.
+
+## macOS question
+
+Public TrinityCore `build_auth_key` data for build 70961 has different keys for
+`Mac A64 WoWC`, `Mac x64 WoWC`, and `Win x64 WoWC`, so the macOS ARM64 key is
+not assumed to be the x64 key. For build 71263 the macOS key is not published
+yet. If a macOS ARM64 `World of Warcraft` binary is available, extract the key
+and compare it, or pass it with `--build-key`.
+
+## Safety
+
+This is data-only: no code pages, no breakpoints, no anti-cheat changes. Keep
+the change data-only. The repository is GPL-3.0 and intentionally open source
+so Blizzard/NetEase engineers can review it.
