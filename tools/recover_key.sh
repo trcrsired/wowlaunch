@@ -113,12 +113,16 @@ if [ -n "$image" ]; then
     echo "$image" >> "$list"
 else
     [ -s "$out/sigstream.bin" ] && echo "$out/sigstream.bin" >> "$list"
-    if ls "$out"/sigstack_*.bin >/dev/null 2>&1; then
+    if find "$out" -maxdepth 1 -name 'sigstack_*.bin' -print -quit | grep -q .; then
         catimg="$out/recover-sigstacks.img"
         : > "$catimg"
-        for f in "$out"/sigstack_*.bin; do
-            tail -c +65 "$f" >> "$catimg"
-        done
+        # A full capture can contain 50k+ files; a shell glob blows the
+        # argument limit, which is why the earlier recovery reported "no
+        # sigstack files".  xargs chunks the list.  Do not strip the 64-byte
+        # header: the key is inside the page, and a linear search does not care
+        # about the inter-file headers.
+        find "$out" -maxdepth 1 -name 'sigstack_*.bin' -print0 |
+            xargs -0 -r cat >> "$catimg"
         echo "$catimg" >> "$list"
     fi
     [ -s "$out/all.bin" ] && echo "$out/all.bin" >> "$list"

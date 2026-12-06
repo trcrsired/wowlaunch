@@ -879,15 +879,14 @@ u8string directory_path(string_view dir) throws
 //
 //   71263  global 749ce9a4ec5a7f399b89fc03d53581ca
 //          CN     2bb9dfae49da4655087576b06f68eb91
-//   71319  global unknown
+//   71319  global 284b2643046b063cc7aba91c33e902e7
 //          CN     5fcc3bc1e9d94e70fd734df56b00f9ac
 //
 // The default CN key is the 71319 one; pass --build-key for older builds.  The
-// global key is what the scan looks for on the stack, so a 71319 global client
-// needs its own global key here (or as an option) once it is recovered.
+// global key is what the scan looks for on the stack.
 constexpr ::fast_io::array<::std::uint_least8_t, 16> global_build_key{
-	0x74, 0x9c, 0xe9, 0xa4, 0xec, 0x5a, 0x7f, 0x39,
-	0x9b, 0x89, 0xfc, 0x03, 0xd5, 0x35, 0x81, 0xca};
+	0x28, 0x4b, 0x26, 0x43, 0x04, 0x6b, 0x06, 0x3c,
+	0xc7, 0xab, 0xa9, 0x1c, 0x33, 0xe9, 0x02, 0xe7};
 constexpr ::fast_io::array<::std::uint_least8_t, 16> china_build_key{
 	0x5f, 0xcc, 0x3b, 0xc1, 0xe9, 0xd9, 0x4e, 0x70,
 	0xfd, 0x73, 0x4d, 0xf5, 0x6b, 0x00, 0xf9, 0xac};

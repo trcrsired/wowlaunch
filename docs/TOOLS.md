@@ -143,7 +143,7 @@ build   variant  key
 71263   CN       2bb9dfae49da4655087576b06f68eb91
 71263   global   749ce9a4ec5a7f399b89fc03d53581ca
 71319   CN       5fcc3bc1e9d94e70fd734df56b00f9ac
-71319   global   not recovered yet
+71319   global   284b2643046b063cc7aba91c33e902e7
 ```
 
 `keyfind_dump` additionally checks the HMAC message length (96 bytes) and can

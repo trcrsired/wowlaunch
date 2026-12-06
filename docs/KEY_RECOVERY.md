@@ -106,6 +106,13 @@ Pinning signals to the challenge/send thread (`--target`) produced 7,502 samples
 and **no** key, so the proof is not reliably on that thread; leave the all-thread
 default alone.
 
+The launcher does not rely on the page at `rsp` at all: it reads the **top
+16 KiB of every thread stack**, and the key sits about `0x15a0` bytes below the
+stack top. The `rsp` page is a shortcut that happens to work when the auth frame
+is shallow (the CN client). When the call stack is deep (the global client
+through `Wow_loader.dll`/Wine), the key is not in that page. All-thread sampling
+plus a **refreshed thread list** is the reliable part; see pitfall 13.
+
 ## What changes per build
 
 | item | how to get it |
@@ -238,21 +245,41 @@ Update the launcher default in `src/main.cc` and record the value in
 
 The global client is the one the launcher actually runs on CN, so its key is
 needed for the launcher's stack substitution (it replaces the global key with
-the CN key before the proof).
+the CN key before the proof). The 71319 global key is
+`284b2643046b063cc7aba91c33e902e7`.
 
 Capture it the same way, under the CN program name so it gets a CN realm ticket:
 
 ```sh
 tools/capture_key.sh --version 71319 \
   --gamedir "/run/media/.../World of Warcraft/_retail_" \
-  --exe WowCN.exe --variant global --timeout 90 --burst 128 \
+  --exe WowCN.exe --variant global --timeout 90 \
   -- -launcherlogin -uid wow
 ```
 
-For 71319 this did **not** yield the global key: the global client reaches the
-CN world server and computes a digest, but sampling never lands in the proof
-window. Do not reinterpret a failed search as a bad capture; check the points in
-"Pitfalls", then use the deterministic hook below.
+The first attempts failed, and the reason is the single most useful lesson in
+this document: `authdump`'s signal sender collected `/proc/self/task` **once**,
+at the challenge. The global client creates the proof thread after that, so the
+sampler never signalled it. The CN client computes on an existing thread, which
+is why the CN key was found immediately. `authdump` now refreshes the thread
+list every 1024 signals; with that fix the ordinary fast capture
+(`sigstream.bin`) returned the key, so `--full` is not required.
+
+There was a second red herring. On the CN client the proof buffer is visible as
+`KeyData || key` adjacent (263 of 271 `KeyData` copies). On the global capture
+that adjacency was absent, which suggested a heap buffer. It was not: the proof
+thread was simply never sampled. The launcher itself has always refreshed its
+thread list (see README); it reads the top 16 KiB of every thread stack, and the
+key sits about `0x15a0` bytes below the stack top. A sampler that only dumps the
+page at `rsp` can miss it when the call stack is deep.
+
+The recovered key reproduces the packet digest in all seven independent global
+captures on this machine, so it is not a one-session fluke:
+
+```text
+global71319refresh  global71319runbook  global71319mem
+global71319rewrite  global71319full2    global71319cap6  global71319cap7
+```
 
 The current launcher needs the global key only because it matches the 16-byte
 value on the stack. A future launcher can instead find the 80-byte
@@ -261,8 +288,9 @@ and then the global key is not needed at all.
 
 ## Deterministic fallback: hook the hash
 
-Use this when the client masks the sampling signal or the proof runs on a thread
-the sampler cannot reach.
+Use this only when the client masks the sampling signal or computes the proof
+somewhere the sampler cannot reach. It was not needed for 71319: the global key
+fell out of a normal capture once the thread list was refreshed.
 
 The 71319 global `Wow.exe` contains its own SHA-512 implementation: the K table
 is at RVA `0x3b78490` (second copy `0x3f1da40`) and the IV at `0x3ec4780` /
@@ -359,6 +387,22 @@ the key next to them.
     but no key, the proof was masked or on another thread. Use `--burst 128` to
     make the client compute many proofs back to back (up to 256 frames per
     read).
+11. **A full capture is tens of thousands of files.** `ls sigstack_*.bin` and
+    shell globs hit the argument limit and look like an empty capture; use
+    `find`. `recover_key.sh` does, and concatenates with `xargs cat`. This bug
+    hid the entire first global full capture.
+12. **Adjacency is not proof of the key's location.** The CN capture happened to
+    show `KeyData || key` adjacent (263 of 271 copies); the global capture did
+    not, which led to the wrong conclusion that the buffer was on the heap. The
+    real cause was an unsampled proof thread. Check the thread list before
+    inventing a new memory model.
+13. **The thread list must be refreshed.** `authdump` originally collected
+    `/proc/self/task` once, at the challenge. A thread created after that was
+    never signalled. The global client creates the proof thread later; the CN
+    client does not, which is exactly why the CN key was easy and the global one
+    looked impossible. The sender now refreshes every 1024 signals, and the
+    launcher has always run a refresh thread. If a new build again "loses" a
+    key, check this first.
 
 ## Registry
 

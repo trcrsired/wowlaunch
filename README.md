@@ -363,12 +363,12 @@ build   region  key
 71263   CN      2bb9dfae49da4655087576b06f68eb91
 71263   global  749ce9a4ec5a7f399b89fc03d53581ca
 71319   CN      5fcc3bc1e9d94e70fd734df56b00f9ac
-71319   global  not recovered yet
+71319   global  284b2643046b063cc7aba91c33e902e7
 ```
 
-The launcher's default CN key is the `71319` one; pass `--build-key` when
-running an older build. The stack scan looks for the *global* key, so a global
-`71319` client needs its own global key in `src/main.cc` once recovered.
+The launcher's default keys are the `71319` ones; pass `--build-key` when
+running an older build. The stack scan looks for the *global* key and replaces
+it with the CN key, so both values must belong to the same build.
 
 The key is not a plain constant in the image. The client decodes it at run time
 and writes the 16 bytes into a stack slot of the world-auth thread just before

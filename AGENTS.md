@@ -28,13 +28,19 @@ interactive console session.
 - `keyfind` now defaults to byte granularity and aligns its thread chunks. The
   old `chunk_start + k*step` scan missed keys that were present when `step` was
   greater than 1.
-- The 71319 **global** key is still unknown (the 71263 global key is
-  `749ce9a4ec5a7f399b89fc03d53581ca`). The stack scan looks for the global key,
-  so a 71319 global client needs its own global key once recovered. The global
-  `Wow.exe` can be fetched from the CDN (see below) and has PDB `Wow.pdb`
-  (GUID `6d0c8cb09396eb439adebd9595032aa4`, age 1). Capture with
-  `tools/capture_key.sh --variant global --exe WowCN.exe`; if sampling still
-  misses, use the deterministic hash hook described in the runbook.
+- The 71319 **global** key is known:
+  `284b2643046b063cc7aba91c33e902e7`. It was recovered from the
+  `global71319refresh` capture after fixing the diagnostic sampler's thread
+  list: it was snapshotted once at the challenge, so a proof thread created
+  later was never signalled. Refreshing every 1024 signals caught it. The key
+  reproduces the digest in all seven independent global captures on this
+  machine. The global `Wow.exe` can be fetched from the CDN (see below) and has
+  PDB `Wow.pdb` (GUID `6d0c8cb09396eb439adebd9595032aa4`, age 1).
+- The launcher's stack scan is the same shape as the probe: enumerate threads,
+  read the top 16 KiB of each stack, find the 16-byte global key, replace it
+  with the CN key. The launcher already runs a refresh thread so threads created
+  later are included; the diagnostic probe originally did not, which is why the
+  global key appeared "missing" while the client was unchanged.
 - Launcher source: `src/main.cc`.
 - Product type is found at runtime: read the target PE sections and scan the
   writable `.data` section for `WoW\0` (`0x00576F57`), then write `WoWC`

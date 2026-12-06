@@ -178,7 +178,7 @@ fi
 
 echo "capture: files:" >&2
 ls -lh "$out"/auth.bin "$out"/conn_*.bin "$out"/sigstream.bin "$out"/sigstack_*.bin 2>/dev/null | head -5 >&2
-n=$(ls "$out"/sigstack_*.bin 2>/dev/null | wc -l)
+n=$(find "$out" -maxdepth 1 -name 'sigstack_*.bin' 2>/dev/null | wc -l)
 echo "capture: $n sigstack files, $(stat -c %s "$out/sigstream.bin" 2>/dev/null || echo 0) sigstream bytes in $out" >&2
 if [ "$n" = 0 ] && [ ! -s "$out/sigstream.bin" ]; then
     echo "capture: no samples; the auth may not have completed" >&2

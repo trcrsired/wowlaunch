@@ -811,6 +811,27 @@ static void sig_sample(int sig, siginfo_t *si, void *vp)
     g_sig_hit = 1;
 }
 
+static int collect_tids(int *tids, int max)
+{
+    int n = 0;
+    int tfd = raw_open("/proc/self/task", O_RDONLY | O_DIRECTORY, 0);
+    if (tfd >= 0) {
+        char dbuf[4096];
+        long r;
+        while ((r = syscall(SYS_getdents64, tfd, dbuf, sizeof dbuf)) > 0) {
+            for (long off = 0; off < r; ) {
+                struct { uint64_t ino; int64_t off; unsigned short reclen; unsigned char type; char name[]; } *d =
+                    (void *)(dbuf + off);
+                int v = atoi(d->name);
+                if (v > 0 && n < max) tids[n++] = v;
+                off += d->reclen;
+            }
+        }
+        syscall(SYS_close, tfd);
+    }
+    return n;
+}
+
 static void *sig_sender(void *arg)
 {
     int tid = (int)(long)arg;
@@ -851,25 +872,10 @@ static void *sig_sender(void *arg)
     for (int bi = 0; bi < g_sig_nbases; bi++)
         fprintf(stderr, " %#llx", g_sig_bases[bi]);
     fprintf(stderr, "\n");
-    int tids[512]; int ntids = 0;
-    {
-        int tfd = raw_open("/proc/self/task", O_RDONLY | O_DIRECTORY, 0);
-        if (tfd >= 0) {
-            char dbuf[4096];
-            long n;
-            while ((n = syscall(SYS_getdents64, tfd, dbuf, sizeof dbuf)) > 0) {
-                for (long off = 0; off < n; ) {
-                    struct { uint64_t ino; int64_t off; unsigned short reclen; unsigned char type; char name[]; } *d =
-                        (void *)(dbuf + off);
-                    int v = atoi(d->name);
-                    if (v > 0 && ntids < 512) tids[ntids++] = v;
-                    off += d->reclen;
-                }
-            }
-            syscall(SYS_close, tfd);
-        }
-    }
+    int tids[512];
+    int ntids = collect_tids(tids, 512);
     if (!ntids) { tids[0] = tid; ntids = 1; }
+    fprintf(stderr, "authdump: sig tids=%d\n", ntids);
     // The proof runs on the thread that received the challenge and calls
     // send().  Round-robin delivery across every thread dilutes the sampler by
     // the process thread count; AUTHD_SIG_TARGET=1 pins delivery to this
@@ -879,6 +885,14 @@ static void *sig_sender(void *arg)
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (long i = 0; !g_sig_hit && !g_sig_stop &&
                     (!g_sig_all || g_sig_dumped < (unsigned long)g_sig_budget); i++) {
+        // The tid list was originally snapshotted once.  If the client creates
+        // a proof worker after the challenge, that thread was never signalled;
+        // refresh often enough to pick up new threads.
+        if ((i & 0x3ff) == 0) {
+            int nn = collect_tids(tids, 512);
+            if (nn) ntids = nn;
+            if (g_sig_target) { tids[0] = tid; ntids = 1; }
+        }
         syscall(SYS_tgkill, pid, tids[i % ntids], g_sig_signal);
         if ((i & 0xffff) == 0) {
             clock_gettime(CLOCK_MONOTONIC, &tn);

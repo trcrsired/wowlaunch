@@ -172,7 +172,12 @@ The 16-byte `buildKey` is per build + platform/arch/type:
 ```text
 CN  (WoWC, 12.1.7.71263)   2bb9dfae49da4655087576b06f68eb91
 global (WoW, 12.1.7.71263) 749ce9a4ec5a7f399b89fc03d53581ca
+CN  (WoWC, 12.1.7.71319)   5fcc3bc1e9d94e70fd734df56b00f9ac
+global (WoW, 12.1.7.71319) 284b2643046b063cc7aba91c33e902e7
 ```
+
+See [`build-keys.tsv`](build-keys.tsv) and [`KEY_RECOVERY.md`](KEY_RECOVERY.md)
+for how each value was recovered.
 
 The key is not present in the image's static data. It is decoded from an
 obfuscated source into the handler context at run time. In the auth path the
