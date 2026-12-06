@@ -11,8 +11,14 @@
 // stores the buffer in $AUTHD_OUT/challenge.bin.  The server's auth response
 // (opcode 0x47) is stored in $AUTHD_OUT/authresp.bin.
 //
+// Version data:
+//   AUTHD_CONFIG=/path/authdump-71319.cfg   (or AUTHD_VERSION=71319, which
+//   looks for authdump-71319.cfg in $AUTHD_OUT, the cwd, or tools/).
+//   The config keys are build=, global_key=, cn_key=, and
+//   auth_check_seed=.  No recompile is needed when a build changes.
+//
 // Build:
-//   gcc -shared -fPIC -O2 -pthread -o authdump.so authdump.c -ldl
+//   gcc -shared -fPIC -O2 -pthread -o authdump.so authdump.c -ldl -lcrypto
 // Use:
 //   AUTHD_OUT=/tmp/authtrace AUTHD_MEM=1 AUTHD_U64=1 \
 //     LD_PRELOAD=$PWD/authdump.so wine ./wowlaunch.exe --region CN --global-on-cn

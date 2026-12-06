@@ -59,7 +59,22 @@ sc=$(hex "$out/conn_sc.bin")
 echo "recover: config=$config seed=$seed"
 echo "recover: keydata=$keydata lc=$lc sc=$sc digest=$digest"
 
-"$here/keyfind" "$out/auth_mem.bin" "$keydata" "$lc" "$sc" "$seed" "$digest" | tee "$out/keyfind.out"
+# Prefer the auth-thread stack dump: it is small and the build key is copied
+# there just before the proof is computed.  stackmem.bin starts with a
+# {address,length} header, so strip it.  Fall back to the full writable-memory
+# dump.
+image=""
+if [ -f "$out/stackmem.bin" ]; then
+    image="$out/stackmem.img"
+    dd if="$out/stackmem.bin" of="$image" bs=1 skip=16 status=none 2>/dev/null ||
+        tail -c +17 "$out/stackmem.bin" > "$image"
+elif [ -f "$out/auth_mem.bin" ]; then
+    image="$out/auth_mem.bin"
+fi
+[ -n "$image" ] || { echo "no stackmem.bin or auth_mem.bin in $out" >&2; exit 1; }
+echo "recover: image=$image ($(stat -c %s "$image") bytes)"
+
+"$here/keyfind" "$image" "$keydata" "$lc" "$sc" "$seed" "$digest" | tee "$out/keyfind.out"
 key=$(sed -n 's/.*key=//p' "$out/keyfind.out" | head -n1)
 [ -n "$key" ] || { echo "recover: key not found" >&2; exit 1; }
 echo "recover: build key = $key"
