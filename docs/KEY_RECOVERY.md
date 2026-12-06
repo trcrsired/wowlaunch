@@ -468,3 +468,43 @@ $EDITOR src/main.cc docs/build-keys.tsv AGENTS.md
 
 Do not guess keys or reuse the previous build's key. A wrong key fails
 identically to a missing one, and the failure code does not tell them apart.
+
+## Native ARM64 (Windows on ARM) client
+
+The 71319 install ships one ARM64 binary for every region (`Wow-ARM64.exe`,
+79,247,568 bytes; the install manifest tags it `CN EU KR TW US`), while x64 has
+separate CN and global binaries. Its 16-byte global build key is
+
+```text
+a3006020e183d208c986c904c882cc09
+```
+
+It is not the x64 key `284b2643046b063cc7aba91c33e902e7`; the x64 value does not
+occur anywhere in the ARM64 process. The ARM64 key is not a literal in the
+binary and is **not present in an idle client at all** — a full 4.78 GB scan of
+the login screen finds zero copies. It is materialised per auth attempt and then
+appears in many thread stacks; the launcher matches and rewrites 80 slots per
+login.
+
+Recovered with `tools/stackdump` plus the ranking step described below: dump the
+changed pages of the top 96 KiB of every thread at 100 Hz, then keep 16-byte
+values that are present in *two independent runs* (a process constant) and are
+not pointer shaped. The key showed up 51 and 43 times respectively; per-process
+noise did not. `tools/memfind` (80-byte `KeyData` + key shape scan) and
+`tools/anchorfind` (`AuthCheckSeed` or arbitrary 16-byte anchor with context)
+are the other two probes; the ARM64 client feeds SHA-512 in pieces, so the x64
+`KeyData || key` adjacency does not exist there.
+
+Status on CN: the product 4CC patch is required (without it the world answers
+`WOW51900243`), and with it the world answers `WOW51900226` (`0x800000E2`) both
+with the client's own key and with the x64 CN key `5fcc3bc1...` substituted, at 64
+KiB and at 512 KiB scan windows. The substitution is early enough (in a captured
+corpus the substituted key appears at offset 143056, the auth string at
+4217456), so the remaining candidates are a heap copy the stack scan never
+reaches, or a CN-specific ARM64 key that this binary does not carry. Spoofing
+the reported architecture (`arm64` -> `x86_64` in the arch name table at
+`0x40e3e54`) makes the client report `Windows 11 (...) x86_64` but does not change
+the reply.
+
+The launcher therefore matches **either** global key; `--build-key` still
+overrides the CN key it substitutes.

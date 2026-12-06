@@ -883,10 +883,16 @@ u8string directory_path(string_view dir) throws
 //          CN     5fcc3bc1e9d94e70fd734df56b00f9ac
 //
 // The default CN key is the 71319 one; pass --build-key for older builds.  The
-// global key is what the scan looks for on the stack.
-constexpr ::fast_io::array<::std::uint_least8_t, 16> global_build_key{
-	0x28, 0x4b, 0x26, 0x43, 0x04, 0x6b, 0x06, 0x3c,
-	0xc7, 0xab, 0xa9, 0x1c, 0x33, 0xe9, 0x02, 0xe7};
+// global keys are what the scan looks for on the stack.  The x64 build and the
+// native ARM64 build carry different 16-byte global keys (the x64 one is
+// 284b.., the ARM64 one was recovered from native stack captures and is
+// constant across processes), so the scanner matches either and rewrites it to
+// the CN key.
+constexpr ::fast_io::array<::fast_io::array<::std::uint_least8_t, 16>, 2> global_build_keys{
+	::fast_io::array<::std::uint_least8_t, 16>{0x28, 0x4b, 0x26, 0x43, 0x04, 0x6b, 0x06, 0x3c,
+											   0xc7, 0xab, 0xa9, 0x1c, 0x33, 0xe9, 0x02, 0xe7},
+	::fast_io::array<::std::uint_least8_t, 16>{0xa3, 0x00, 0x60, 0x20, 0xe1, 0x83, 0xd2, 0x08,
+											   0xc9, 0x86, 0xc9, 0x04, 0xc8, 0x82, 0xcc, 0x09}};
 constexpr ::fast_io::array<::std::uint_least8_t, 16> china_build_key{
 	0x5f, 0xcc, 0x3b, 0xc1, 0xe9, 0xd9, 0x4e, 0x70,
 	0xfd, 0x73, 0x4d, 0xf5, 0x6b, 0x00, 0xf9, 0xac};
@@ -1047,8 +1053,9 @@ void refresh_stack_list(key_patch_state &state) noexcept
 }
 
 // Scan the top of one stack for the global build key and overwrite every copy
-// with the CN key.  The client keeps its per-build key in a stack slot near the
-// top of the world-auth thread's stack while it computes the proof.
+// with the CN key.  The client keeps its per-build key in stack slots while it
+// computes the proof; on the ARM64 client the copies sit about 40 KiB below the
+// stack top, so the window is 64 KiB and not the 16 KiB the x64 client needed.
 void patch_key_in_stack(key_patch_state &state, stack_range const &range) noexcept
 {
 	auto const nt_read{::fast_io::win32::nt::NtReadVirtualMemory};
@@ -1056,8 +1063,8 @@ void patch_key_in_stack(key_patch_state &state, stack_range const &range) noexce
 
 	constexpr ::std::size_t chunk{16 * 1024};
 	::fast_io::array<unsigned char, chunk + 16> buffer;
-	constexpr ::std::size_t key_size{global_build_key.size()};
-	::std::uint_least64_t const window{16ull << 10};
+	constexpr ::std::size_t key_size{china_build_key.size()};
+	::std::uint_least64_t const window{64ull << 10};
 	::std::uint_least64_t address{range.base - range.limit > window ? range.base - window : range.limit};
 	while (address + key_size <= range.base)
 	{
@@ -1074,8 +1081,12 @@ void patch_key_in_stack(key_patch_state &state, stack_range const &range) noexce
 		}
 		for (::std::size_t i{}; i + key_size <= got; ++i)
 		{
-			if (__builtin_memcmp(buffer.data() + i, global_build_key.data(), key_size) == 0)
+			for (auto const &candidate : global_build_keys)
 			{
+				if (__builtin_memcmp(buffer.data() + i, candidate.data(), key_size) != 0)
+				{
+					continue;
+				}
 				::std::size_t written{};
 				if (nt_write(state.process, reinterpret_cast<void *>(address + i),
 							 state.china_key.data(), key_size,
@@ -1084,6 +1095,7 @@ void patch_key_in_stack(key_patch_state &state, stack_range const &range) noexce
 				{
 					state.patched = state.patched + 1;
 				}
+				break;
 			}
 		}
 		// Overlap the tail so a key split across two chunks is still seen.
