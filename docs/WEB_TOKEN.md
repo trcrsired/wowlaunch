@@ -7,13 +7,13 @@ region switch are required.
 The token is a credential. Treat it like a password: do not share it, do not
 paste it into chat, and do not put it in a screenshot.
 
-## Fast path: `wowtoken.exe`
+## Fast path: `wowlaunch --fetch-token`
 
-Build or download `wowtoken.exe` next to `wowlaunch.exe`, then run it for the
-region you want. The tool defaults to **US**; this project usually needs CN:
+Build or download `wowlaunch.exe`, then run it with `--fetch-token` for the
+region you want. The launcher defaults to **US**; this project usually needs CN:
 
 ```bat
-wowtoken.exe --region CN
+wowlaunch --fetch-token --region CN
 ```
 
 It does the whole dance:
@@ -42,34 +42,34 @@ wowlaunch.exe --region CN --global-on-cn
 Useful options:
 
 ```text
+--fetch-token      fetch/store the token, then exit (required for this mode)
 --product NAME     WoW (default) or WoWC for Classic
 --region NAME      US (default), EU, KR, TW, CN
 --game-account N   set GAME_ACCOUNT (e.g. WoW2)
 --locale NAME      set LOCALE / LOCALE_AUDIO
 --token TOKEN      use TOKEN directly (avoid: shell history)
---stdin            read the token from standard input
+--token-stdin      read the token from standard input
 --no-browser       do not open the login page
 --no-clipboard     do not poll the clipboard
 --timeout SECONDS  clipboard timeout (default 300)
---print-url        print the login URL and exit
---launch           start wowlaunch.exe --region NAME --global-on-cn
+--print-token-url  print the login URL and exit
 ```
 
-If you prefer not to use the clipboard, paste the token with `--stdin`:
+If you prefer not to use the clipboard, paste the token with `--token-stdin`:
 
 ```bat
-wowtoken.exe --region CN --stdin
+wowlaunch --fetch-token --region CN --token-stdin
 ```
 
 For the US default, omit `--region CN`:
 
 ```bat
-wowtoken.exe
+wowlaunch --fetch-token
 ```
 
 ## What to do in the browser
 
-1. Open a **private/incognito** window (or let `wowtoken.exe` open it).
+1. Open a **private/incognito** window (or let `wowlaunch --fetch-token` open it).
 2. Log in with your own CN Battle.net/NetEase account.
 3. After login the browser lands on an error or blank page. The address bar
    contains a token in the form:
@@ -84,7 +84,7 @@ wowtoken.exe
    http://localhost:0/?ST=CN-0123456789abcdef0123456789abcdef-123456789&flowTrackingId=...
    ```
 
-4. Copy only `CN-<hex>-<accountid>`. If you are using `wowtoken.exe`, just press
+4. Copy only `CN-<hex>-<accountid>`. If you are using the integrated fetch, just press
    Ctrl+C after selecting the token; the tool detects it automatically.
 
 Notes:
@@ -97,7 +97,7 @@ Notes:
 
 ## Manual path
 
-If you do not want to run `wowtoken.exe`, you can store the token yourself.
+If you do not want to use `--fetch-token`, you can store the token yourself.
 
 ### 1. Get the token
 
@@ -208,6 +208,6 @@ account credentials itself. The token method is only for automatic login.
 - Use a private browser window.
 - Do not share the token, its screenshot, or the redirect URL.
 - Do not commit it to a repository or paste it into an issue.
-- `wowtoken.exe` clears the clipboard after reading the token.
+- `wowlaunch --fetch-token` clears the clipboard after reading the token.
 - If the token leaks, log out of all sessions / change the account password and
   invalidate the token through the account site.

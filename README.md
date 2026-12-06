@@ -79,7 +79,7 @@ packaging decision that the protocol does not require.
 
 1. Put `wowlaunch.exe` in your `_retail_` directory (or pass `--dir`).
 2. Make sure `Wow.exe` (the global client) is there.
-3. Optional: run `wowtoken.exe --region CN` once to store a website login
+3. Optional: run `wowlaunch --fetch-token --region CN` once to store a website login
    token without the Battle.net app (see
    [`docs/WEB_TOKEN.md`](docs/WEB_TOKEN.md)). The tool defaults to US; pass
    `--region CN` for China. If you skip this, `wowlaunch` will use an existing
@@ -135,7 +135,7 @@ So there are three ways to use it:
 - **Existing Battle.net session/token:** launch Battle.net once (or use the
   token it already left in the registry), close it, then run `wowlaunch`. The
   client authenticates with the stored token.
-- **Website token (no Battle.net app):** run `wowtoken.exe --region CN` (the
+- **Website token (no Battle.net app):** run `wowlaunch --fetch-token --region CN` (the
   tool defaults to US). It opens the selected official login page
   (`externalChallenge=login&app=WoW`), waits for the `<REGION>-...` token on the
   clipboard, DPAPI-protects it exactly like Battle.net, writes
@@ -420,7 +420,8 @@ x86_64:
 clang++ -fherbceptions -lherbceptions -fno-exceptions -fno-rtti \
   -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -flto=thin \
   --config="$HOME/cfgs/x86_64-windows-msvc.cfg" \
-  -I"$HOME/libraries/fast_io/include" src/main.cc -o wowlaunch.exe
+  -I"$HOME/libraries/fast_io/include" src/main.cc -o wowlaunch.exe \
+  -lcrypt32 -lshell32 -ladvapi32
 ```
 
 ARM64:
@@ -429,7 +430,8 @@ ARM64:
 clang++ -fherbceptions -lherbceptions -fno-exceptions -fno-rtti \
   -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -flto=thin \
   --config="$HOME/cfgs/aarch64-windows-msvc.cfg" \
-  -I"$HOME/libraries/fast_io/include" src/main.cc -o wowlaunch_arm64.exe
+  -I"$HOME/libraries/fast_io/include" src/main.cc -o wowlaunch_arm64.exe \
+  -lcrypt32 -lshell32 -ladvapi32
 ```
 
 Or use `./build.sh` (see the script for the environment variables).
@@ -437,8 +439,7 @@ Or use `./build.sh` (see the script for the environment variables).
 ## Repository layout
 
 ```text
-src/main.cc          launcher
-src/wowtoken.cc      standalone WEB_TOKEN helper (no Battle.net app)
+src/main.cc          launcher and --fetch-token helper
 docs/PROTOCOL.md     world-auth protocol, keys, offsets, mechanism
 docs/WEB_TOKEN.md    get a token from the official web login, without the app
 docs/REPORTING.md    what to send Blizzard if an account is actioned
@@ -446,7 +447,7 @@ docs/TOOLS.md        diagnostic tools and how they were used
 tools/               Wine-side probes, token helper, reference implementations
 ```
 
-Build outputs: `wowlaunch.exe`, `wowtoken.exe` (and the ARM64 variants).
+Build outputs: `wowlaunch.exe` and `wowlaunch_arm64.exe`.
 
 ## Diagnostics
 

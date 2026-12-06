@@ -12,6 +12,10 @@
 // HKCU\Software\Blizzard Entertainment\Battle.net\Launch Options\<product>,
 // launcher login is used; otherwise the in-game login form is shown.
 //
+// --fetch-token obtains a WEB_TOKEN from the official Battle.net/NetEase login
+// page without the desktop app, protects it with DPAPI, and stores it in the
+// same launch-options registry key.
+//
 // --global-on-cn starts the global x64 client under the name WowCN.exe (a
 // temporary hardlink), patches the initialized product type in memory, and
 // substitutes the CN per-build world-auth key on the client's auth thread.
@@ -26,6 +30,10 @@
 #include <fast_io_hosted/process/process/arg_env.h>
 #include <fast_io_hosted/platforms/win32/api/apis.h>
 #include <fast_io_hosted/platforms/nt/nt_api.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace
 {
@@ -48,6 +56,15 @@ struct options
 	bool dry_run{};
 	bool check{};
 	bool global_on_cn{};
+	bool fetch_token{};
+	bool print_token_url{};
+	bool token_stdin{};
+	bool no_browser{};
+	bool no_clipboard{};
+	string_view game_account{};
+	string_view locale{};
+	string_view token{};
+	::std::uint_least32_t token_timeout{300};
 	int extra_index{};
 };
 
@@ -72,6 +89,18 @@ void usage() throws
 		"  --check             print the selected client/token state and exit\n"
 		"  --no-wait           do not wait for the game to exit\n"
 		"  --dry-run           print what would be done and exit\n"
+		"\n"
+		"Token options:\n"
+		"  --fetch-token       fetch/store a WEB_TOKEN from the official login\n"
+		"                      page, then exit\n"
+		"  --print-token-url   print the token login URL and exit\n"
+		"  --token TOKEN       use TOKEN with --fetch-token (avoid: shell history)\n"
+		"  --token-stdin       read the token from stdin with --fetch-token\n"
+		"  --no-browser        do not open the login page\n"
+		"  --no-clipboard      do not poll the clipboard\n"
+		"  --timeout SECONDS   clipboard timeout for --fetch-token (default: 300)\n"
+		"  --game-account N    set GAME_ACCOUNT when storing a token\n"
+		"  --locale NAME       set LOCALE/LOCALE_AUDIO when storing a token\n"
 		"  -h, --help          this help\n"
 		"\n"
 		"For CN, either place the China Release Wow.exe next to the global one as\n"
@@ -109,6 +138,458 @@ bool registry_has_web_token(string_view product) throws
 		key, u"WEB_TOKEN", nullptr, __builtin_addressof(type), nullptr, __builtin_addressof(size))};
 	::fast_io::win32::RegCloseKey(key);
 	return (result == 0 || result == 234 /* ERROR_MORE_DATA */) && size != 0;
+}
+
+constexpr ::std::size_t hkey_current_user{0x80000001ull};
+constexpr ::std::uint_least32_t key_read_write{0x0002001Fu}; // KEY_READ | KEY_WRITE
+constexpr ::std::uint_least32_t reg_sz{1u};
+constexpr ::std::uint_least32_t reg_binary{3u};
+constexpr ::std::uint_least32_t cf_unicode_text{13u};
+constexpr int sw_shownormal{1};
+
+// DATA_BLOB is { DWORD cbData; BYTE *pbData; } on Windows.
+struct data_blob
+{
+	::std::uint_least32_t cbData{};
+	unsigned char *pbData{};
+};
+
+using reg_create_key_ex_type = ::std::int_least32_t (*)(
+	::std::size_t, char16_t const *, ::std::uint_least32_t, char16_t *,
+	::std::uint_least32_t, ::std::uint_least32_t, void *, ::std::size_t *,
+	::std::uint_least32_t *) noexcept;
+using reg_set_value_ex_type = ::std::int_least32_t (*)(
+	::std::size_t, char16_t const *, ::std::uint_least32_t,
+	::std::uint_least32_t, void const *, ::std::uint_least32_t) noexcept;
+using crypt_protect_type = int (*)(
+	data_blob *, char16_t const *, data_blob *, void *, void *,
+	::std::uint_least32_t, data_blob *) noexcept;
+using open_clipboard_type = int (*)(void *) noexcept;
+using close_clipboard_type = int (*)() noexcept;
+using empty_clipboard_type = int (*)() noexcept;
+using get_clipboard_data_type = void *(*)(::std::uint_least32_t) noexcept;
+using global_lock_type = void *(*)(void *) noexcept;
+using global_unlock_type = int (*)(void *) noexcept;
+using local_free_type = void *(*)(void *) noexcept;
+
+struct win_api
+{
+	void *advapi{};
+	void *crypt32{};
+	void *user32{};
+	void *kernel32{};
+	reg_create_key_ex_type reg_create_key_ex{};
+	reg_set_value_ex_type reg_set_value_ex{};
+	crypt_protect_type crypt_protect{};
+	crypt_protect_type crypt_unprotect{};
+	open_clipboard_type open_clipboard{};
+	close_clipboard_type close_clipboard{};
+	empty_clipboard_type empty_clipboard{};
+	get_clipboard_data_type get_clipboard_data{};
+	global_lock_type global_lock{};
+	global_unlock_type global_unlock{};
+	local_free_type local_free{};
+};
+
+void *load_module(char16_t const *name) noexcept
+{
+	if (void *module{::fast_io::win32::GetModuleHandleW(name)}; module != nullptr)
+	{
+		return module;
+	}
+	return ::fast_io::win32::LoadLibraryW(name);
+}
+
+bool load_api(win_api &api) noexcept
+{
+	api.advapi = load_module(u"advapi32.dll");
+	api.crypt32 = load_module(u"crypt32.dll");
+	api.user32 = load_module(u"user32.dll");
+	api.kernel32 = load_module(u"kernel32.dll");
+	if (api.advapi == nullptr || api.crypt32 == nullptr || api.user32 == nullptr ||
+		api.kernel32 == nullptr)
+	{
+		return false;
+	}
+	api.reg_create_key_ex = reinterpret_cast<reg_create_key_ex_type>(
+		::fast_io::win32::GetProcAddress(api.advapi, "RegCreateKeyExW"));
+	api.reg_set_value_ex = reinterpret_cast<reg_set_value_ex_type>(
+		::fast_io::win32::GetProcAddress(api.advapi, "RegSetValueExW"));
+	api.crypt_protect = reinterpret_cast<crypt_protect_type>(
+		::fast_io::win32::GetProcAddress(api.crypt32, "CryptProtectData"));
+	api.crypt_unprotect = reinterpret_cast<crypt_protect_type>(
+		::fast_io::win32::GetProcAddress(api.crypt32, "CryptUnprotectData"));
+	api.open_clipboard = reinterpret_cast<open_clipboard_type>(
+		::fast_io::win32::GetProcAddress(api.user32, "OpenClipboard"));
+	api.close_clipboard = reinterpret_cast<close_clipboard_type>(
+		::fast_io::win32::GetProcAddress(api.user32, "CloseClipboard"));
+	api.empty_clipboard = reinterpret_cast<empty_clipboard_type>(
+		::fast_io::win32::GetProcAddress(api.user32, "EmptyClipboard"));
+	api.get_clipboard_data = reinterpret_cast<get_clipboard_data_type>(
+		::fast_io::win32::GetProcAddress(api.user32, "GetClipboardData"));
+	api.global_lock = reinterpret_cast<global_lock_type>(
+		::fast_io::win32::GetProcAddress(api.kernel32, "GlobalLock"));
+	api.global_unlock = reinterpret_cast<global_unlock_type>(
+		::fast_io::win32::GetProcAddress(api.kernel32, "GlobalUnlock"));
+	api.local_free = reinterpret_cast<local_free_type>(
+		::fast_io::win32::GetProcAddress(api.kernel32, "LocalFree"));
+	return api.reg_create_key_ex != nullptr && api.reg_set_value_ex != nullptr &&
+		   api.crypt_protect != nullptr && api.crypt_unprotect != nullptr &&
+		   api.open_clipboard != nullptr && api.close_clipboard != nullptr &&
+		   api.empty_clipboard != nullptr && api.get_clipboard_data != nullptr &&
+		   api.global_lock != nullptr && api.global_unlock != nullptr &&
+		   api.local_free != nullptr;
+}
+
+bool is_hex(char c) noexcept
+{
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+bool is_digit(char c) noexcept
+{
+	return c >= '0' && c <= '9';
+}
+
+bool token_prefix_ok(string_view token, string_view region) noexcept
+{
+	if (token.size() < 4 || token[2] != '-')
+	{
+		return false;
+	}
+	char a{token[0]}, b{token[1]};
+	if (a >= 'a' && a <= 'z') a = static_cast<char>(a - 'a' + 'A');
+	if (b >= 'a' && b <= 'z') b = static_cast<char>(b - 'a' + 'A');
+	if (region.size() == 2)
+	{
+		char r0{region[0]}, r1{region[1]};
+		if (r0 >= 'a' && r0 <= 'z') r0 = static_cast<char>(r0 - 'a' + 'A');
+		if (r1 >= 'a' && r1 <= 'z') r1 = static_cast<char>(r1 - 'a' + 'A');
+		return a == r0 && b == r1;
+	}
+	return true;
+}
+
+bool valid_token(string_view token, string_view region) noexcept
+{
+	if (!token_prefix_ok(token, region))
+	{
+		return false;
+	}
+	::std::size_t i{3};
+	::std::size_t hex_begin{i};
+	while (i != token.size() && is_hex(token[i]))
+	{
+		++i;
+	}
+	if (i == hex_begin || i == token.size() || token[i] != '-')
+	{
+		return false;
+	}
+	++i;
+	::std::size_t digits_begin{i};
+	while (i != token.size() && is_digit(token[i]))
+	{
+		++i;
+	}
+	return i != digits_begin && i == token.size();
+}
+
+// Read a CF_UNICODETEXT clipboard value as an ASCII token.  Returns false if
+// the clipboard is busy, empty, or does not contain a token.
+bool read_clipboard(win_api const &api, char *out, ::std::size_t capacity) noexcept
+{
+	if (api.open_clipboard(nullptr) == 0)
+	{
+		return false;
+	}
+	bool ok{};
+	if (void *handle{api.get_clipboard_data(cf_unicode_text)}; handle != nullptr)
+	{
+		if (char16_t *text{static_cast<char16_t *>(api.global_lock(handle))}; text != nullptr)
+		{
+			::std::size_t n{};
+			bool ascii{true};
+			for (; n + 1 < capacity && text[n] != 0; ++n)
+			{
+				char16_t c{text[n]};
+				if (c < 0x20 || c >= 0x7F)
+				{
+					ascii = false;
+					break;
+				}
+				out[n] = static_cast<char>(c);
+			}
+			out[n] = 0;
+			ok = ascii && n != 0;
+			api.global_unlock(handle);
+		}
+	}
+	api.close_clipboard();
+	return ok;
+}
+
+void clear_clipboard(win_api const &api) noexcept
+{
+	if (api.open_clipboard(nullptr) != 0)
+	{
+		api.empty_clipboard();
+		api.close_clipboard();
+	}
+}
+
+bool set_value(win_api const &api, ::std::size_t key, char16_t const *name,
+			   ::std::uint_least32_t type, void const *data,
+			   ::std::uint_least32_t size) noexcept
+{
+	return api.reg_set_value_ex(key, name, 0, type, data, size) == 0;
+}
+
+bool set_string(win_api const &api, ::std::size_t key, char16_t const *name,
+				u16string const &value) noexcept
+{
+	return set_value(api, key, name, reg_sz, value.c_str(),
+					 static_cast<::std::uint_least32_t>((value.size() + 1) * sizeof(char16_t)));
+}
+
+u16string login_url(string_view region, string_view product) throws
+{
+	u16string url;
+	if (region == "CN" || region == "cn")
+	{
+		url = u"https://account.battlenet.com.cn/login/zh/?externalChallenge=login&app=";
+	}
+	else if (region == "US" || region == "us")
+	{
+		url = u"https://us.battle.net/login/en/?externalChallenge=login&app=";
+	}
+	else if (region == "EU" || region == "eu")
+	{
+		url = u"https://eu.battle.net/login/en/?externalChallenge=login&app=";
+	}
+	else if (region == "KR" || region == "kr")
+	{
+		url = u"https://kr.battle.net/login/ko/?externalChallenge=login&app=";
+	}
+	else if (region == "TW" || region == "tw")
+	{
+		url = u"https://tw.battle.net/login/zh/?externalChallenge=login&app=";
+	}
+	else
+	{
+		url = u"https://us.battle.net/login/en/?externalChallenge=login&app=";
+	}
+	url.append(widen(product));
+	return url;
+}
+
+
+int fetch_web_token(options const &opt) throws
+{
+	u16string const url{login_url(opt.region, opt.product)};
+	if (opt.print_token_url)
+	{
+		::fast_io::io::println(::fast_io::mnp::code_cvt(url));
+		return 0;
+	}
+
+	win_api api{};
+	if (!load_api(api))
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: could not load advapi32/crypt32/user32/kernel32");
+		return 1;
+	}
+
+	if (!opt.no_browser)
+	{
+		::fast_io::io::println("wowlaunch: opening the official login page...");
+		::fast_io::io::println("  ", ::fast_io::mnp::code_cvt(url));
+		::fast_io::win32::ShellExecuteW(nullptr, u"open", url.c_str(), nullptr, nullptr,
+										sw_shownormal);
+		::fast_io::io::println(
+			"wowlaunch: log in, then copy the token from the address bar.\n"
+			"wowlaunch: it looks like <REGION>-<hex>-<accountid> "
+			"(ST=... in the URL).");
+	}
+
+	char token_buf[512]{};
+	string_view token{};
+	if (!opt.token.is_empty())
+	{
+		token = opt.token;
+	}
+	else if (opt.token_stdin)
+	{
+		::fast_io::io::println("wowlaunch: paste the token and press Enter:");
+		if (::std::fgets(token_buf, sizeof(token_buf), stdin) == nullptr)
+		{
+			::fast_io::io::perrln("wowlaunch: no token read");
+			return 1;
+		}
+		::std::size_t n{::std::strlen(token_buf)};
+		while (n != 0 && (token_buf[n - 1] == '\n' || token_buf[n - 1] == '\r' ||
+						  token_buf[n - 1] == ' ' || token_buf[n - 1] == '\t'))
+		{
+			token_buf[--n] = 0;
+		}
+		token = string_view{token_buf, n};
+	}
+	else if (!opt.no_clipboard)
+	{
+		::fast_io::io::println(
+			"wowlaunch: waiting for the token on the clipboard (timeout ",
+			opt.token_timeout, "s)...");
+		::std::uint_least32_t waited{};
+		bool got{};
+		while (waited <= opt.token_timeout * 1000u)
+		{
+			if (read_clipboard(api, token_buf, sizeof(token_buf)))
+			{
+				string_view candidate{token_buf};
+				if (valid_token(candidate, opt.region))
+				{
+					token = candidate;
+					got = true;
+					break;
+				}
+			}
+			::fast_io::win32::Sleep(250);
+			waited += 250;
+		}
+		if (!got)
+		{
+			::fast_io::io::perrln(
+				"wowlaunch: timed out; use --token-stdin or --token, or copy the "
+				"token and try again");
+			return 1;
+		}
+		::fast_io::io::println("wowlaunch: token detected on the clipboard");
+	}
+	else
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: no token source (use --token-stdin, --token, or "
+			"the clipboard)");
+		return 2;
+	}
+
+	if (!valid_token(token, opt.region))
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: the token is not in <REGION>-<hex>-<accountid> form");
+		return 1;
+	}
+
+	// Battle.net protects WEB_TOKEN with DPAPI (CurrentUser) and this fixed
+	// 16-byte entropy.
+	static unsigned char const entropy[16]{
+		0xc8, 0x76, 0xf4, 0xae, 0x4c, 0x95, 0x2e, 0xfe,
+		0xf2, 0xfa, 0x0f, 0x54, 0x19, 0xc0, 0x9c, 0x43};
+	data_blob plain{static_cast<::std::uint_least32_t>(token.size()),
+					reinterpret_cast<unsigned char *>(const_cast<char *>(token.data()))};
+	data_blob ent{sizeof(entropy), const_cast<unsigned char *>(entropy)};
+	data_blob protected_blob{};
+	if (api.crypt_protect(&plain, nullptr, &ent, nullptr, nullptr, 0,
+						  &protected_blob) == 0)
+	{
+		::fast_io::io::perrln("wowlaunch: CryptProtectData failed, error ",
+							  ::fast_io::win32::GetLastError());
+		return 1;
+	}
+
+	u16string const reg_path{u"Software\\Blizzard Entertainment\\Battle.net\\Launch Options\\"};
+	u16string full_path{reg_path};
+	full_path.append(widen(opt.product));
+	::std::size_t key{};
+	::std::uint_least32_t disposition{};
+	if (api.reg_create_key_ex(hkey_current_user, full_path.c_str(), 0, nullptr, 0,
+							  key_read_write, nullptr, &key, &disposition) != 0)
+	{
+		::fast_io::io::perrln("wowlaunch: RegCreateKeyExW failed, error ",
+							  ::fast_io::win32::GetLastError());
+		api.local_free(protected_blob.pbData);
+		return 1;
+	}
+
+	bool ok{set_value(api, key, u"WEB_TOKEN", reg_binary, protected_blob.pbData,
+					  protected_blob.cbData)};
+	u16string const region_w{widen(opt.region)};
+	ok = ok && set_string(api, key, u"REGION", region_w);
+	if (!opt.game_account.is_empty())
+	{
+		ok = ok && set_string(api, key, u"GAME_ACCOUNT", widen(opt.game_account));
+	}
+	if (!opt.locale.is_empty())
+	{
+		u16string const locale_w{widen(opt.locale)};
+		ok = ok && set_string(api, key, u"LOCALE", locale_w);
+		ok = ok && set_string(api, key, u"LOCALE_AUDIO", locale_w);
+	}
+
+	// Read back and decrypt to prove the value round-trips to the same token.
+	bool verified{};
+	{
+		::std::uint_least32_t type{};
+		::std::uint_least32_t size{};
+		if (::fast_io::win32::RegQueryValueExW(key, u"WEB_TOKEN", nullptr, &type,
+											   nullptr, &size) == 0 &&
+			type == reg_binary && size != 0)
+		{
+			unsigned char *buffer{static_cast<unsigned char *>(::std::malloc(size))};
+			if (buffer != nullptr)
+			{
+				if (::fast_io::win32::RegQueryValueExW(key, u"WEB_TOKEN", nullptr, &type,
+													   buffer, &size) == 0)
+				{
+					data_blob check_in{size, buffer};
+					data_blob check_ent{sizeof(entropy), const_cast<unsigned char *>(entropy)};
+					data_blob check_out{};
+					if (api.crypt_unprotect(&check_in, nullptr, &check_ent, nullptr,
+											nullptr, 0, &check_out) != 0)
+					{
+						verified = check_out.cbData == token.size() &&
+								   ::std::memcmp(check_out.pbData, token.data(),
+												 token.size()) == 0;
+						api.local_free(check_out.pbData);
+					}
+					else
+					{
+						::fast_io::io::perrln(
+							"wowlaunch: DPAPI verify failed, error ",
+							::fast_io::win32::GetLastError(), ", size=", size);
+					}
+				}
+				::std::free(buffer);
+			}
+		}
+	}
+	ok = ok && verified;
+
+	::fast_io::win32::RegCloseKey(key);
+	api.local_free(protected_blob.pbData);
+
+	if (!ok)
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: could not write/verify the token registry value, error ",
+			::fast_io::win32::GetLastError());
+		return 1;
+	}
+
+	if (opt.token.is_empty() && !opt.token_stdin)
+	{
+		clear_clipboard(api);
+	}
+
+	::fast_io::io::println(
+		"wowlaunch: WEB_TOKEN stored for '", opt.product, "' (region ",
+		opt.region, ").");
+	::fast_io::io::println("wowlaunch: next: wowlaunch --region ", opt.region,
+						   (opt.region == "CN" || opt.region == "cn")
+							   ? string_view{" --global-on-cn"}
+							   : string_view{""});
+	return 0;
 }
 
 bool is_cn(string_view region) noexcept
@@ -699,6 +1180,63 @@ try
 		{
 			opt.global_on_cn = true;
 		}
+		else if (arg == "--fetch-token")
+		{
+			opt.fetch_token = true;
+		}
+		else if (arg == "--print-token-url")
+		{
+			opt.print_token_url = true;
+		}
+		else if (arg == "--token")
+		{
+			if (++i == argc)
+			{
+				::fast_io::io::perrln("missing value for --token");
+				return 2;
+			}
+			opt.token = string_view{::fast_io::mnp::os_c_str(argv[i])};
+		}
+		else if (arg == "--token-stdin")
+		{
+			opt.token_stdin = true;
+		}
+		else if (arg == "--no-browser")
+		{
+			opt.no_browser = true;
+		}
+		else if (arg == "--no-clipboard")
+		{
+			opt.no_clipboard = true;
+		}
+		else if (arg == "--timeout")
+		{
+			if (++i == argc)
+			{
+				::fast_io::io::perrln("missing value for --timeout");
+				return 2;
+			}
+			opt.token_timeout = static_cast<::std::uint_least32_t>(
+				::std::strtoul(argv[i], nullptr, 10));
+		}
+		else if (arg == "--game-account")
+		{
+			if (++i == argc)
+			{
+				::fast_io::io::perrln("missing value for --game-account");
+				return 2;
+			}
+			opt.game_account = string_view{::fast_io::mnp::os_c_str(argv[i])};
+		}
+		else if (arg == "--locale")
+		{
+			if (++i == argc)
+			{
+				::fast_io::io::perrln("missing value for --locale");
+				return 2;
+			}
+			opt.locale = string_view{::fast_io::mnp::os_c_str(argv[i])};
+		}
 		else if (arg == "--dir")
 		{
 			if (++i == argc)
@@ -746,6 +1284,20 @@ try
 			usage();
 			return 2;
 		}
+	}
+
+	if (!opt.fetch_token && !opt.print_token_url &&
+		(!opt.token.is_empty() || opt.token_stdin || opt.no_browser ||
+		 opt.no_clipboard || !opt.game_account.is_empty() || !opt.locale.is_empty()))
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: token options require --fetch-token (or --print-token-url)");
+		return 2;
+	}
+
+	if (opt.fetch_token || opt.print_token_url)
+	{
+		return fetch_web_token(opt);
 	}
 
 	bool const token_present{registry_has_web_token(opt.product)};
