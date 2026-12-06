@@ -113,6 +113,11 @@ is shallow (the CN client). When the call stack is deep (the global client
 through `Wow_loader.dll`/Wine), the key is not in that page. All-thread sampling
 plus a **refreshed thread list** is the reliable part; see pitfall 13.
 
+Measured on the `global71319refresh` capture: the key was at `rsp + 0x478`, and
+`0x1a50` below the end of its `rw-p` stack mapping — squarely in the top 16 KiB
+that the launcher scans. The sampler only found it after the proof thread
+appeared in the refreshed `/proc/self/task` list.
+
 ## What changes per build
 
 | item | how to get it |
@@ -280,6 +285,12 @@ captures on this machine, so it is not a one-session fluke:
 global71319refresh  global71319runbook  global71319mem
 global71319rewrite  global71319full2    global71319cap6  global71319cap7
 ```
+
+End-to-end check: with `284b…` in `src/main.cc`, the rebuilt launcher on the
+global client captured a `CMSG_AUTH_SESSION` whose digest is the **CN** digest
+(`cn_match=1`), not the global one. That is the launcher's stack scanner finding
+the `284b…` slot and replacing it with `5fcc…` before the proof — the same
+substitution that was verified in-world for 71263.
 
 The current launcher needs the global key only because it matches the 16-byte
 value on the stack. A future launcher can instead find the 80-byte
