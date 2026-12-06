@@ -25,11 +25,9 @@
 
 #include <fast_io.h>
 #include <fast_io_device.h>
+#include <fast_io_dsal/array.h>
 #include <fast_io_dsal/string.h>
 #include <fast_io_dsal/string_view.h>
-#include <fast_io_hosted/process/process/arg_env.h>
-#include <fast_io_hosted/platforms/win32/api/apis.h>
-#include <fast_io_hosted/platforms/nt/nt_api.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -68,12 +66,12 @@ struct options
 	int extra_index{};
 };
 
-void usage() throws
+void usage(string_view program) throws
 {
 	::fast_io::io::perrln(
-		"wowlaunch - launch World of Warcraft with a chosen region, without Battle.net\n"
+		program, " - launch World of Warcraft with a chosen region, without Battle.net\n"
 		"\n"
-		"Usage: wowlaunch [options] [-- game-args...]\n"
+		"Usage: ", program, " [options] [-- game-args...]\n"
 		"\n"
 		"Options:\n"
 		"  --region NAME       portal value: US (default), EU, KR, TW, CN\n"
@@ -257,14 +255,12 @@ bool token_prefix_ok(string_view token, string_view region) noexcept
 	{
 		return false;
 	}
-	char a{token[0]}, b{token[1]};
-	if (a >= 'a' && a <= 'z') a = static_cast<char>(a - 'a' + 'A');
-	if (b >= 'a' && b <= 'z') b = static_cast<char>(b - 'a' + 'A');
+	char a{::fast_io::char_category::to_c_upper(token.front())};
+	char b{::fast_io::char_category::to_c_upper(token[1])};
 	if (region.size() == 2)
 	{
-		char r0{region[0]}, r1{region[1]};
-		if (r0 >= 'a' && r0 <= 'z') r0 = static_cast<char>(r0 - 'a' + 'A');
-		if (r1 >= 'a' && r1 <= 'z') r1 = static_cast<char>(r1 - 'a' + 'A');
+		char r0{::fast_io::char_category::to_c_upper(region.front())};
+		char r1{::fast_io::char_category::to_c_upper(region[1])};
 		return a == r0 && b == r1;
 	}
 	return true;
@@ -413,7 +409,7 @@ int fetch_web_token(options const &opt) throws
 			"(ST=... in the URL).");
 	}
 
-	char token_buf[512]{};
+	::fast_io::array<char, 512> token_buf{};
 	string_view token{};
 	if (!opt.token.is_empty())
 	{
@@ -422,18 +418,22 @@ int fetch_web_token(options const &opt) throws
 	else if (opt.token_stdin)
 	{
 		::fast_io::io::println("wowlaunch: paste the token and press Enter:");
-		if (::std::fgets(token_buf, sizeof(token_buf), stdin) == nullptr)
+		if (::std::fgets(token_buf.data(), token_buf.size(), stdin) == nullptr)
 		{
 			::fast_io::io::perrln("wowlaunch: no token read");
 			return 1;
 		}
-		::std::size_t n{::std::strlen(token_buf)};
-		while (n != 0 && (token_buf[n - 1] == '\n' || token_buf[n - 1] == '\r' ||
-						  token_buf[n - 1] == ' ' || token_buf[n - 1] == '\t'))
+		::std::size_t n{::std::strlen(token_buf.data())};
+		while (n != 0)
 		{
-			token_buf[--n] = 0;
+			char const last{token_buf.data()[n - 1]};
+			if (last != '\n' && last != '\r' && last != ' ' && last != '\t')
+			{
+				break;
+			}
+			token_buf.data()[--n] = 0;
 		}
-		token = string_view{token_buf, n};
+		token = string_view{token_buf.data(), n};
 	}
 	else if (!opt.no_clipboard)
 	{
@@ -444,9 +444,10 @@ int fetch_web_token(options const &opt) throws
 		bool got{};
 		while (waited <= opt.token_timeout * 1000u)
 		{
-			if (read_clipboard(api, token_buf, sizeof(token_buf)))
+			if (read_clipboard(api, token_buf.data(), token_buf.size()))
 			{
-				string_view candidate{token_buf};
+				string_view candidate{token_buf.data(),
+									  ::std::strlen(token_buf.data())};
 				if (valid_token(candidate, opt.region))
 				{
 					token = candidate;
@@ -483,12 +484,13 @@ int fetch_web_token(options const &opt) throws
 
 	// Battle.net protects WEB_TOKEN with DPAPI (CurrentUser) and this fixed
 	// 16-byte entropy.
-	static unsigned char const entropy[16]{
+	static constexpr ::fast_io::array<unsigned char, 16> entropy{
 		0xc8, 0x76, 0xf4, 0xae, 0x4c, 0x95, 0x2e, 0xfe,
 		0xf2, 0xfa, 0x0f, 0x54, 0x19, 0xc0, 0x9c, 0x43};
 	data_blob plain{static_cast<::std::uint_least32_t>(token.size()),
 					reinterpret_cast<unsigned char *>(const_cast<char *>(token.data()))};
-	data_blob ent{sizeof(entropy), const_cast<unsigned char *>(entropy)};
+	data_blob ent{static_cast<::std::uint_least32_t>(entropy.size()),
+				  const_cast<unsigned char *>(entropy.data())};
 	data_blob protected_blob{};
 	if (api.crypt_protect(&plain, nullptr, &ent, nullptr, nullptr, 0,
 						  &protected_blob) == 0)
@@ -543,7 +545,8 @@ int fetch_web_token(options const &opt) throws
 													   buffer, &size) == 0)
 				{
 					data_blob check_in{size, buffer};
-					data_blob check_ent{sizeof(entropy), const_cast<unsigned char *>(entropy)};
+					data_blob check_ent{static_cast<::std::uint_least32_t>(entropy.size()),
+										const_cast<unsigned char *>(entropy.data())};
 					data_blob check_out{};
 					if (api.crypt_unprotect(&check_in, nullptr, &check_ent, nullptr,
 											nullptr, 0, &check_out) != 0)
@@ -630,9 +633,8 @@ bool same_name(string_view a, string_view b) noexcept
 	}
 	for (::std::size_t i{}; i != a.size(); ++i)
 	{
-		char x{a[i]}, y{b[i]};
-		if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
-		if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+		char const x{::fast_io::char_category::to_c_lower(a[i])};
+		char const y{::fast_io::char_category::to_c_lower(b[i])};
 		if (x != y)
 		{
 			return false;
@@ -679,13 +681,75 @@ u8string directory_path(string_view dir) throws;
 // product type.  A hardlink keeps the real CN binary (if any) out of the way
 // for the run and restores it afterwards; a marker file lets the next run
 // recover if the launcher is killed while the link is in place.
-struct cn_alias
+class cn_alias
 {
+public:
+	cn_alias() noexcept = default;
+	cn_alias(cn_alias const &) = delete;
+	cn_alias &operator=(cn_alias const &) = delete;
+	cn_alias(cn_alias &&other) noexcept
+		: target{::std::move(other.target)}, backup{::std::move(other.backup)},
+		  marker{::std::move(other.marker)}, moved_real{other.moved_real},
+		  active{other.active}, restore_failed_{other.restore_failed_}
+	{
+		other.moved_real = false;
+		other.active = false;
+	}
+	cn_alias &operator=(cn_alias &&other) noexcept
+	{
+		if (__builtin_addressof(other) == this) [[unlikely]]
+		{
+			return *this;
+		}
+		release();
+		target = ::std::move(other.target);
+		backup = ::std::move(other.backup);
+		marker = ::std::move(other.marker);
+		moved_real = other.moved_real;
+		active = other.active;
+		restore_failed_ = other.restore_failed_;
+		other.moved_real = false;
+		other.active = false;
+		return *this;
+	}
+	~cn_alias()
+	{
+		release();
+	}
+
+	void release() noexcept
+	{
+		if (!active)
+		{
+			return;
+		}
+		::fast_io::win32::DeleteFileW(target.c_str());
+		if (moved_real)
+		{
+			if (!::fast_io::win32::MoveFileW(backup.c_str(), target.c_str()))
+			{
+				// Keep the marker so the next run can still recover.
+				restore_failed_ = true;
+				active = false;
+				return;
+			}
+			moved_real = false;
+		}
+		::fast_io::win32::DeleteFileW(marker.c_str());
+		active = false;
+	}
+
+	bool restore_failed() const noexcept
+	{
+		return restore_failed_;
+	}
+
 	u16string target{};
 	u16string backup{};
 	u16string marker{};
 	bool moved_real{};
 	bool active{};
+	bool restore_failed_{};
 };
 
 cn_alias make_cn_alias(string_view dir, string_view global_exe, string_view cn_name) throws
@@ -756,26 +820,6 @@ cn_alias make_cn_alias(string_view dir, string_view global_exe, string_view cn_n
 	return alias;
 }
 
-void release_cn_alias(cn_alias &alias) throws
-{
-	if (!alias.active)
-	{
-		return;
-	}
-	::fast_io::win32::DeleteFileW(alias.target.c_str());
-	::fast_io::win32::DeleteFileW(alias.marker.c_str());
-	if (alias.moved_real)
-	{
-		if (!::fast_io::win32::MoveFileW(alias.backup.c_str(), alias.target.c_str()))
-		{
-			::fast_io::io::perrln(
-				"wowlaunch: could not restore the original WowCN.exe from ",
-				"WowCN.exe.wowlaunch-real (GetLastError=", ::fast_io::win32::GetLastError(), ")");
-		}
-	}
-	alias.active = false;
-}
-
 u8string directory_path(string_view dir) throws
 {
 	if (dir.is_empty())
@@ -791,10 +835,10 @@ u8string directory_path(string_view dir) throws
 // just before computing the auth proof, where it stays put while the expensive
 // SRP proof is computed.  Replacing that stack copy with the CN key makes the
 // global client produce the CN proof itself, without touching the game code.
-constexpr ::std::uint_least8_t global_build_key[16]{
+constexpr ::fast_io::array<::std::uint_least8_t, 16> global_build_key{
 	0x74, 0x9c, 0xe9, 0xa4, 0xec, 0x5a, 0x7f, 0x39,
 	0x9b, 0x89, 0xfc, 0x03, 0xd5, 0x35, 0x81, 0xca};
-constexpr ::std::uint_least8_t china_build_key[16]{
+constexpr ::fast_io::array<::std::uint_least8_t, 16> china_build_key{
 	0x2b, 0xb9, 0xdf, 0xae, 0x49, 0xda, 0x46, 0x55,
 	0x08, 0x75, 0x76, 0xb0, 0x6f, 0x68, 0xeb, 0x91};
 
@@ -836,7 +880,7 @@ struct key_patch_state
 	volatile int stop{};
 	volatile unsigned long patched{};
 	volatile ::std::uint_least32_t stack_count{};
-	stack_range stacks[4096]{};
+	::fast_io::array<stack_range, 4096> stacks{};
 };
 
 // Rebuild the shared list of thread-stack ranges.  Writing all entries before
@@ -847,7 +891,7 @@ void refresh_stack_list(key_patch_state &state) noexcept
 	{
 		return;
 	}
-	stack_range local[4096];
+	::fast_io::array<stack_range, 4096> local;
 	::std::uint_least32_t count{};
 
 	auto add_thread = [&](void *thread) noexcept {
@@ -873,7 +917,7 @@ void refresh_stack_list(key_patch_state &state) noexcept
 		{
 			return;
 		}
-		if (base <= limit || base - limit > (64ull << 20) || count >= 4096)
+		if (base <= limit || base - limit > (64ull << 20) || count >= local.size())
 		{
 			return;
 		}
@@ -927,22 +971,19 @@ void refresh_stack_list(key_patch_state &state) noexcept
 	}
 	else
 	{
-		void *thread{};
+		::fast_io::win32_file thread{};
 		for (;;)
 		{
 			void *next{};
-			auto const status{state.next_thread(state.process, thread, state.thread_access, 0, 0,
+			auto const status{state.next_thread(state.process, thread.native_handle(),
+												 state.thread_access, 0, 0,
 												 __builtin_addressof(next))};
-			if (thread != nullptr)
-			{
-				::fast_io::win32::CloseHandle(thread);
-			}
 			if (status != 0 || next == nullptr)
 			{
 				break;
 			}
-			thread = next;
-			add_thread(thread);
+			thread.reset(next);
+			add_thread(next);
 		}
 	}
 	for (::std::uint_least32_t i{}; i != count; ++i)
@@ -964,38 +1005,39 @@ void patch_key_in_stack(key_patch_state &state, stack_range const &range) noexce
 	auto const nt_write{::fast_io::win32::nt::NtWriteVirtualMemory};
 
 	constexpr ::std::size_t chunk{16 * 1024};
-	unsigned char buffer[chunk + 16];
+	::fast_io::array<unsigned char, chunk + 16> buffer;
+	constexpr ::std::size_t key_size{global_build_key.size()};
 	::std::uint_least64_t const window{16ull << 10};
 	::std::uint_least64_t address{range.base - range.limit > window ? range.base - window : range.limit};
-	while (address + sizeof(global_build_key) <= range.base)
+	while (address + key_size <= range.base)
 	{
 		::std::size_t const remaining{static_cast<::std::size_t>(range.base - address)};
 		::std::size_t const want{remaining < chunk ? remaining : chunk};
 		::std::size_t got{};
-		if (nt_read(state.process, reinterpret_cast<void *>(address), buffer, want,
+		if (nt_read(state.process, reinterpret_cast<void *>(address), buffer.data(), want,
 					__builtin_addressof(got)) != 0 ||
-			got < sizeof(global_build_key))
+			got < key_size)
 		{
 			// Uncommitted/guard page: step one page and keep going.
 			address += 0x1000;
 			continue;
 		}
-		for (::std::size_t i{}; i + sizeof(global_build_key) <= got; ++i)
+		for (::std::size_t i{}; i + key_size <= got; ++i)
 		{
-			if (__builtin_memcmp(buffer + i, global_build_key, sizeof(global_build_key)) == 0)
+			if (__builtin_memcmp(buffer.data() + i, global_build_key.data(), key_size) == 0)
 			{
 				::std::size_t written{};
 				if (nt_write(state.process, reinterpret_cast<void *>(address + i),
-							 const_cast<::std::uint_least8_t *>(china_build_key), sizeof(china_build_key),
+							 const_cast<::std::uint_least8_t *>(china_build_key.data()), key_size,
 							 __builtin_addressof(written)) == 0 &&
-					written == sizeof(china_build_key))
+					written == key_size)
 				{
 					state.patched = state.patched + 1;
 				}
 			}
 		}
 		// Overlap the tail so a key split across two chunks is still seen.
-		address += got >= sizeof(global_build_key) - 1 ? got - (sizeof(global_build_key) - 1) : got;
+		address += got >= key_size - 1 ? got - (key_size - 1) : got;
 	}
 }
 
@@ -1125,6 +1167,11 @@ void patch_cn_product(void *process, bool persist) throws
 int main(int argc, char **argv)
 try
 {
+	if (argc == 0)
+	{
+		return 1;
+	}
+	string_view const program{::fast_io::mnp::os_c_str(*argv)};
 	options opt;
 
 	for (int i{1}; i < argc; ++i)
@@ -1270,7 +1317,7 @@ try
 		}
 		else if (arg == "-h" || arg == "--help")
 		{
-			usage();
+			usage(program);
 			return 0;
 		}
 		else if (arg == "--")
@@ -1281,7 +1328,7 @@ try
 		else
 		{
 			::fast_io::io::perrln("unknown option: ", arg);
-			usage();
+			usage(program);
 			return 2;
 		}
 	}
@@ -1408,15 +1455,16 @@ try
 	if (!::fast_io::win32::CreateProcessW(nullptr, args.args.data(), nullptr, nullptr, 1, 0x00000400 /* CREATE_UNICODE_ENVIRONMENT */, nullptr, cwd_ptr, &si, &pi))
 	{
 		::fast_io::io::perrln("CreateProcessW failed, GetLastError=", ::fast_io::win32::GetLastError());
-		release_cn_alias(alias);
 		return 1;
 	}
 
 	key_patch_state key_state{};
 	constexpr ::std::uint_least32_t key_workers{6};
-	void *key_threads[key_workers]{};
-	scan_worker_arg key_args[key_workers]{};
-	void *key_refresh{};
+	::fast_io::array<::fast_io::win32_file, key_workers> key_threads{
+		::fast_io::win32_file{}, ::fast_io::win32_file{}, ::fast_io::win32_file{},
+		::fast_io::win32_file{}, ::fast_io::win32_file{}, ::fast_io::win32_file{}};
+	::fast_io::array<scan_worker_arg, key_workers> key_args{};
+	::fast_io::win32_file key_refresh{};
 	if (patch_product)
 	{
 		key_state.process = pi.hProcess;
@@ -1440,15 +1488,15 @@ try
 		}
 		if (key_state.next_thread != nullptr || key_state.create_snapshot != nullptr)
 		{
-			key_refresh = ::fast_io::win32::CreateThread(
-				nullptr, 0, refresh_thread, __builtin_addressof(key_state), 0, nullptr);
+			key_refresh = ::fast_io::win32_file{::fast_io::win32::CreateThread(
+				nullptr, 0, refresh_thread, __builtin_addressof(key_state), 0, nullptr)};
 			for (::std::uint_least32_t i{}; i != key_workers; ++i)
 			{
 				key_args[i].state = __builtin_addressof(key_state);
 				key_args[i].id = i;
 				key_args[i].workers = key_workers;
-				key_threads[i] = ::fast_io::win32::CreateThread(
-					nullptr, 0, scan_worker_thread, __builtin_addressof(key_args[i]), 0, nullptr);
+				key_threads[i] = ::fast_io::win32_file{::fast_io::win32::CreateThread(
+					nullptr, 0, scan_worker_thread, __builtin_addressof(key_args[i]), 0, nullptr)};
 			}
 		}
 	}
@@ -1461,17 +1509,15 @@ try
 	}
 
 	key_state.stop = 1;
-	if (key_refresh != nullptr)
+	if (key_refresh)
 	{
-		::fast_io::win32::WaitForSingleObject(key_refresh, 0xFFFFFFFFu);
-		::fast_io::win32::CloseHandle(key_refresh);
+		::fast_io::win32::WaitForSingleObject(key_refresh.native_handle(), 0xFFFFFFFFu);
 	}
 	for (::std::uint_least32_t i{}; i != key_workers; ++i)
 	{
-		if (key_threads[i] != nullptr)
+		if (key_threads[i])
 		{
-			::fast_io::win32::WaitForSingleObject(key_threads[i], 0xFFFFFFFFu);
-			::fast_io::win32::CloseHandle(key_threads[i]);
+			::fast_io::win32::WaitForSingleObject(key_threads[i].native_handle(), 0xFFFFFFFFu);
 		}
 	}
 	if (patch_product && key_state.patched != 0)
@@ -1488,7 +1534,14 @@ try
 			::fast_io::win32::WaitForSingleObject(process.native_handle(), 0xFFFFFFFFu);
 		}
 	}
-	release_cn_alias(alias);
+	alias.release();
+	if (alias.restore_failed())
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: could not restore the original WowCN.exe from ",
+			"WowCN.exe.wowlaunch-real (GetLastError=",
+			::fast_io::win32::GetLastError(), ")");
+	}
 	return 0;
 }
 catch throws(::std::error e)
