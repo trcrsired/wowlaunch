@@ -870,18 +870,27 @@ u8string directory_path(string_view dir) throws
 	return ::fast_io::basic_general_concat<false, char8_t, u8string>(::fast_io::mnp::code_cvt(dir));
 }
 
-// The per-build world-auth keys for retail build 12.1.7.71263.  The global x64
-// client has the global key built in; the China Release client has the CN key.
-// The client copies its 16-byte key onto the stack of the world-auth thread
-// just before computing the auth proof, where it stays put while the expensive
-// SRP proof is computed.  Replacing that stack copy with the CN key makes the
-// global client produce the CN proof itself, without touching the game code.
+// The per-build world-auth keys.  The global x64 client has the global key
+// built in; the China Release client has the CN key.  The client copies its
+// 16-byte key onto the stack of the world-auth thread just before computing
+// the auth proof, where it stays put while the expensive SRP proof is
+// computed.  Replacing that stack copy with the CN key makes the global client
+// produce the CN proof itself, without touching the game code.
+//
+//   71263  global 749ce9a4ec5a7f399b89fc03d53581ca
+//          CN     2bb9dfae49da4655087576b06f68eb91
+//   71319  global unknown
+//          CN     5fcc3bc1e9d94e70fd734df56b00f9ac
+//
+// The default CN key is the 71319 one; pass --build-key for older builds.  The
+// global key is what the scan looks for on the stack, so a 71319 global client
+// needs its own global key here (or as an option) once it is recovered.
 constexpr ::fast_io::array<::std::uint_least8_t, 16> global_build_key{
 	0x74, 0x9c, 0xe9, 0xa4, 0xec, 0x5a, 0x7f, 0x39,
 	0x9b, 0x89, 0xfc, 0x03, 0xd5, 0x35, 0x81, 0xca};
 constexpr ::fast_io::array<::std::uint_least8_t, 16> china_build_key{
-	0x2b, 0xb9, 0xdf, 0xae, 0x49, 0xda, 0x46, 0x55,
-	0x08, 0x75, 0x76, 0xb0, 0x6f, 0x68, 0xeb, 0x91};
+	0x5f, 0xcc, 0x3b, 0xc1, 0xe9, 0xd9, 0x4e, 0x70,
+	0xfd, 0x73, 0x4d, 0xf5, 0x6b, 0x00, 0xf9, 0xac};
 
 using nt_get_next_thread_type = ::std::uint_least32_t (*)(
 	void *, void *, ::std::uint_least32_t, ::std::uint_least32_t,

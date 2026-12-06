@@ -5,10 +5,11 @@
 Blizzard binary; it does not ship, replace, or patch the client on disk.
 
 The interesting part is that the global and China clients are the same build
-(`12.1.7.71263`). The CN world server accepts the global client once the client
-is started under the CN program name and the CN per-build world-auth key is
-substituted in memory. This is a data-only change: no code page is modified, and
-the game's anti-cheat/protector is not disabled, faked, or bypassed.
+(`12.1.7.71263`, and again for `12.1.7.71319`). The CN world server accepts the
+global client once the client is started under the CN program name and the CN
+per-build world-auth key is substituted in memory. This is a data-only change:
+no code page is modified, and the game's anti-cheat/protector is not disabled,
+faked, or bypassed.
 
 **Status:** verified in-world on live CN realms with the global x64 client
 (character loaded, world server accepted the auth session). The launcher also
@@ -195,6 +196,38 @@ wowlaunch --region NAME [options]
 
 Battle.net launch-option order is preserved: `-launcherlogin` before `-uid`.
 
+## Getting the binaries without Battle.net
+
+`tools/ngdp.py` is a self-contained NGDP/TACT client (Python 3, no third-party
+packages). It speaks to the same version service and CDN that the Battle.net app
+uses. For `12.1.7.71319` every region resolves to the same build, and the install
+manifest contains both executables:
+
+| file | region tag | size |
+| --- | --- | --- |
+| `Wow.exe` (global x64) | `US` (also `EU/KR/TW`) | 80,754,896 |
+| `Wow.exe` (CN x64) | `CN` | 104,280,784 |
+| `Wow-ARM64.exe` | `CN` and `US` | 79,247,568 |
+
+```sh
+# global x64 client
+tools/ngdp.py download --name Wow.exe --exact \
+  --tag Windows --tag x86_64 --tag US -o Wow.exe
+
+# CN x64 client (byte-identical to the Battle.net-installed one)
+tools/ngdp.py download --name Wow.exe --exact \
+  --tag Windows --tag x86_64 --tag CN -o WowCN.exe
+
+# native Windows-on-ARM client
+tools/ngdp.py download --name Wow-ARM64.exe --exact \
+  --tag Windows --tag arm64 -o Wow-ARM64.exe
+```
+
+`tools/ngdp.py list --name Wow` prints every candidate and its tags. Every
+download is checked against the content MD5 from the install manifest. Per-build
+files (manifests, indexes, archives) are cached under
+`~/.cache/wowlaunch-ngdp`. See [`docs/TOOLS.md`](docs/TOOLS.md).
+
 ## How it works
 
 ### The short version
@@ -321,9 +354,16 @@ digest    = HMAC-SHA512(digestKey,
 region-dependent input is the 16-byte `buildKey`:
 
 ```text
-CN     2bb9dfae49da4655087576b06f68eb91
-global 749ce9a4ec5a7f399b89fc03d53581ca
+build   region  key
+71263   CN      2bb9dfae49da4655087576b06f68eb91
+71263   global  749ce9a4ec5a7f399b89fc03d53581ca
+71319   CN      5fcc3bc1e9d94e70fd734df56b00f9ac
+71319   global  not recovered yet
 ```
+
+The launcher's default CN key is the `71319` one; pass `--build-key` when
+running an older build. The stack scan looks for the *global* key, so a global
+`71319` client needs its own global key in `src/main.cc` once recovered.
 
 The key is not a plain constant in the image. The client decodes it at run time
 and writes the 16 bytes into a stack slot of the world-auth thread just before
@@ -414,9 +454,10 @@ Blizzard's own client and authentication flow, not a cheat.
 
 The protector blocks code patching, `int3` traps and hardware breakpoints. This
 launcher avoids all of them. It is a data-only modification. The build keys and
-the 16 KiB stack window are specific to build `12.1.7.71263`; a different build
-needs new keys (and may move the stack slot). The product type is found by
-scanning `.data`, so it no longer needs a hard-coded RVA.
+the 16 KiB stack window are specific to the build (`12.1.7.71263` and
+`12.1.7.71319` are both known); a different build needs new keys (and may move
+the stack slot). The product type is found by scanning `.data`, so it no longer
+needs a hard-coded RVA.
 
 ## Windows on ARM
 

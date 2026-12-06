@@ -44,6 +44,37 @@ The first proof used `AUTHD_REWRITE_DIGEST=1` to rewrite the digest in `send`.
 `AUTHD_STACKKEY=1` is the cleaner in-process version of the stack-slot
 substitution.
 
+## `ngdp.py`
+
+A self-contained NGDP/TACT client. It asks Blizzard's version service for a
+build, reads the build/CDN configs, decodes the install and encoding manifests,
+and downloads files from the CDN. It needs no Battle.net account or install and
+only uses the Python standard library.
+
+```sh
+# current builds per region
+tools/ngdp.py versions
+
+# install-manifest entries whose name contains "Wow", with their tags
+tools/ngdp.py list --name Wow
+
+# pick one variant by tag and download it (MD5-verified)
+tools/ngdp.py download --name Wow.exe --exact \
+  --tag Windows --tag x86_64 --tag US -o Wow.exe
+tools/ngdp.py download --name Wow.exe --exact \
+  --tag Windows --tag x86_64 --tag CN -o WowCN.exe
+
+# everything the install manifest lists for a tag set
+tools/ngdp.py download-all --tag Windows --tag x86_64 -o ./Warcraft
+```
+
+For `12.1.7.71319` the `us/eu/cn/kr/tw/sg` rows all point at the same build
+config, and the install manifest carries separate `Wow.exe` entries tagged `CN`
+and `US`. `--build-config HEX` pins a build, `--cdn HOST` adds a CDN, and
+`--cache DIR` moves the cache. Files that are not stored loose are located in the
+per-archive `.index` files (scanned in parallel and cached); this is the path
+used by `download-all`.
+
 ## `gtls_pid.c`
 
 Per-PID GnuTLS plaintext capture. Set `GTLS_DIR=dir`; the shim writes
@@ -68,8 +99,11 @@ For CN build `12.1.7.71263`, `buildKey` is
 Scan an image or an `authdump` for a 16-byte build key. The known keys are:
 
 ```text
-CN     2bb9dfae49da4655087576b06f68eb91
-global 749ce9a4ec5a7f399b89fc03d53581ca
+build   region  key
+71263   CN      2bb9dfae49da4655087576b06f68eb91
+71263   global  749ce9a4ec5a7f399b89fc03d53581ca
+71319   CN      5fcc3bc1e9d94e70fd734df56b00f9ac
+71319   global  not recovered yet
 ```
 
 `keyfind_dump` additionally checks the HMAC message length (96 bytes) and can

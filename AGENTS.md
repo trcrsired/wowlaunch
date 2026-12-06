@@ -11,10 +11,17 @@ interactive console session.
   `b4ffa2b837987b0fd448e0fcf2c1174b`). The `.build.info` now lists
   `Alternate Windows arm64 CN`, so the native ARM64 client may finally be the
   official CN ARM64 build. Try launching it directly from Battle.net first.
-- The default build key in this repo is still the **71263** CN key. It is not
-  assumed to work on 71319. If the direct native client still fails with
-  `WOW51900243`, extract the 71319 key (or use `--build-key`) before blaming the
-  launcher.
+- The **71319 CN x64 key is now known**:
+  `5fcc3bc1e9d94e70fd734df56b00f9ac`. It was recovered with
+  `authdump`/`keyfind` by sampling the whole `.text` range
+  (`sig_ranges=0x1000-0x4400000`) with `AUTHD_SIGALL=1`; see
+  `tools/authdump-71319.cfg`. The default CN key in `src/main.cc` is this 71319
+  key; use `--build-key` for 71263.
+- The 71319 **global** key is still unknown (the 71263 global key is
+  `749ce9a4ec5a7f399b89fc03d53581ca`). The stack scan looks for the global key,
+  so a 71319 global client needs its own global key once recovered. The global
+  `Wow.exe` can be fetched from the CDN (see below) and has PDB `Wow.pdb`
+  (GUID `6d0c8cb09396eb439adebd9595032aa4`, age 1).
 - Launcher source: `src/main.cc`.
 - Product type is found at runtime: read the target PE sections and scan the
   writable `.data` section for `WoW\0` (`0x00576F57`), then write `WoWC`
@@ -22,7 +29,12 @@ interactive console session.
 - The CN build key is per platform/arch/type. No Windows ARM64 CN key is
   published, so the launcher uses the x64 CN key by default. `--build-key HEX`
   overrides it.
-- The x64 CN key is `2bb9dfae49da4655087576b06f68eb91`.
+- 71263 keys: CN `2bb9dfae49da4655087576b06f68eb91`, global
+  `749ce9a4ec5a7f399b89fc03d53581ca`.
+- `tools/ngdp.py` downloads builds/binaries straight from Blizzard's CDN
+  without Battle.net. For 71319, `--tag US` selects the global `Wow.exe` and
+  `--tag CN` the CN one; both come from the same build. The CN download is
+  byte-identical to the Battle.net-installed client.
 - The x64 product-type RVA reference is `0x6D51DE8`; the runtime scan finds it
   on x64 and finds the ARM64 address automatically.
 
