@@ -12,7 +12,9 @@ the game's anti-cheat/protector is not disabled, faked, or bypassed.
 
 **Status:** verified in-world on live CN realms with the global x64 client
 (character loaded, world server accepted the auth session). The launcher also
-builds for ARM64, but CN is x64-only today (see below).
+builds and runs natively on Windows on ARM and supports the native ARM64
+client. Because no Windows ARM64 CN build key is published, the ARM64 path
+reuses the x64 CN key by default; `--build-key` overrides it.
 
 ## Why this exists
 
@@ -75,6 +77,10 @@ request to stop splitting one game build into incompatible distributions.
 Windows on ARM, Linux, and users with a single install are paying for a
 packaging decision that the protocol does not require.
 
+The project is GPL-3.0 and intentionally open source. If this workaround causes
+account or support issues, Blizzard/NetEase engineers can inspect the data-only
+implementation here and provide an official fix; there is no hidden component.
+
 ## Quick start
 
 1. Put `wowlaunch.exe` in your `_retail_` directory (or pass `--dir`).
@@ -96,6 +102,14 @@ packaging decision that the protocol does not require.
    - patches the product type in memory;
    - substitutes the CN world-auth build key on the client's auth thread;
    - waits for the client to exit, then restores the original `WowCN.exe`.
+
+   On Windows on ARM with the native ARM64 client, use the ARM64 launcher and
+   point it at `Wow-ARM64.exe`:
+
+   ```bat
+   wowlaunch_arm64.exe --region CN --global-on-cn ^
+     --exe Wow-ARM64.exe --cn-exe Wow-ARM64.exe
+   ```
 
 5. Keep the launcher running until you reach the character screen / world. The
    launcher must be alive to patch the auth thread and to restore files on exit.
@@ -166,8 +180,10 @@ wowlaunch --region NAME [options]
 --product NAME       Battle.net launch-options key (default: WoW)
 --uid NAME           -uid value (default: wow)
 --exe NAME           global client binary (default: Wow.exe)
---cn-exe NAME        CN alias name (default: WowCN.exe; must be WowCN.exe)
+--cn-exe NAME        CN alias/name (default: WowCN.exe)
 --global-on-cn       run the global client on CN
+--build-key HEX      override the 16-byte CN build key (32 hex chars;
+                     default: the x64 CN key)
 --dir PATH           client directory (default: current directory)
 --launcher-login     always pass -launcherlogin
 --no-launcher-login  never pass -launcherlogin
@@ -248,19 +264,21 @@ chosen earlier, from the program name.
 
 The client stores its 4CC product type in an initialized `.data` value. Global
 builds write `WoW\0` (`0x00576F57`); China builds write `WoWC` (`0x576F5743`).
-The launcher finds the image base through the child process's PEB
-(`NtQueryInformationProcess`), then writes the CN value with
-`NtWriteVirtualMemory`.
+The launcher reads the target's PE section table and scans the writable
+`.data` section for `WoW\0`, so it does not depend on a hard-coded RVA. On the
+x64 build this finds exactly one value, at the previously known RVA.
 
 | item | value |
 | --- | --- |
 | build | `12.1.7.71263` |
-| product-type RVA | `0x6D51DE8` |
+| x64 product-type RVA (reference) | `0x6D51DE8` |
 | global value | `0x00576F57` (`"WoW\0"`) |
 | CN value | `0x576F5743` (`"WoWC"`) |
 
 The value is not a one-shot patch: the client can reset it during startup or
-reconnects, so the launcher keeps enforcing it until the process exits.
+reconnects, so the launcher keeps enforcing it until the process exits. If the
+client already reports `WoWC` (as some ARM64 builds do), the scan finds no
+`WoW\0` and the launcher leaves the product type alone.
 
 #### 3. Battle.net login and the realm join
 
@@ -395,20 +413,29 @@ Blizzard's own client and authentication flow, not a cheat.
 ## Protector notes
 
 The protector blocks code patching, `int3` traps and hardware breakpoints. This
-launcher avoids all of them. It is a data-only modification. The constants and
+launcher avoids all of them. It is a data-only modification. The build keys and
 the 16 KiB stack window are specific to build `12.1.7.71263`; a different build
-needs new RVAs and keys.
+needs new keys (and may move the stack slot). The product type is found by
+scanning `.data`, so it no longer needs a hard-coded RVA.
 
 ## Windows on ARM
 
-The launcher builds and runs natively on ARM64, but CN is x64-only today:
+The launcher builds and runs natively on ARM64 and supports the native
+`Wow-ARM64.exe` client. The ARM64 client already reports the `WoWC` product type
+in some builds. If it reports `WoW`, the launcher locates the product-type 4CC
+by reading the target's PE sections and scanning `.data`, so no ARM64 RVA is
+required.
 
-- the CN client is the official x64 binary;
-- the product-type RVA and the per-build keys are architecture/build specific;
-- the CN CDN's `Wow-ARM64.exe` is the generic ARM64 build, not a China Release
-  build, and lacks the CN bits.
+The world-auth key is per platform/arch/type. Blizzard has not published a
+Windows ARM64 CN key, so the launcher reuses the x64 CN key by default. This is
+the same data-only key substitution used on x64. If a build needs a different
+key, pass `--build-key` with 32 hex characters.
 
-The ARM64 launcher works for non-CN regions.
+For macOS, the China Release arm64 client has its own build key. Public
+TrinityCore `build_auth_key` data for build 70961 shows different keys for
+`Mac A64 WoWC`, `Mac x64 WoWC`, and `Win x64 WoWC`, so the macOS ARM64 key is
+not assumed to be the x64 key. `--build-key` can be used once the macOS key is
+known.
 
 ## Build
 

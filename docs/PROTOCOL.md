@@ -231,16 +231,23 @@ The protector blocks code patching, `int3`, and hardware breakpoints:
 The launcher only touches data. It does not patch code, set breakpoints, disable
 Warden, or fake any anti-cheat check. The game's checks run normally.
 
-## ARM64
+## ARM64 / Windows on ARM
 
-The CN client is the official x64 binary. The CN CDN's `Wow-ARM64.exe` is the
-generic ARM64 build, not a China Release build; it lacks
-`NetEaseAntiCheatInterface`, `wowAccountID`, and `realmCfgID`. Tested with a CN
-account, it fails the same way the unpatched global x64 client does
-(`WOW51900243` / result `243`).
+The launcher supports the native Windows ARM64 client. It does not use an ARM64
+product-type RVA: it reads the target's PE section table and scans the writable
+`.data` section for the `WoW\0` 4CC, then patches every candidate to `WoWC`.
+The same scan finds the known address on x64, so one code path covers both.
 
-There is no ARM64 CN binary to analyse, so `--global-on-cn` is x64-only. The
-launcher itself builds and runs on ARM64 for non-CN regions.
+The build key is per platform/arch/type. There is no published Windows ARM64 CN
+key, so the launcher uses the x64 CN key as a fallback (`--build-key` can
+override it). A machine that already has an ARM64 CN client still needs the key
+substitution; the product type may already be `WoWC`.
+
+The macOS China Release arm64 client has its own key. Public TrinityCore
+`build_auth_key` data for build 70961 lists different keys for `Mac A64 WoWC`,
+`Mac x64 WoWC`, and `Win x64 WoWC`, so the macOS ARM64 key is not assumed to be
+the x64 key. Extract the macOS key from the client (or supply it with
+`--build-key`) if that platform is targeted.
 
 ## Reproducing the result
 

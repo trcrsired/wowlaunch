@@ -26,6 +26,7 @@
 #include <fast_io.h>
 #include <fast_io_device.h>
 #include <fast_io_dsal/array.h>
+#include <fast_io_dsal/index_span.h>
 #include <fast_io_dsal/string.h>
 #include <fast_io_dsal/string_view.h>
 
@@ -39,6 +40,43 @@ namespace
 using ::fast_io::string_view;
 using ::fast_io::u16string;
 using ::fast_io::u8string;
+
+int hex_digit(char c) noexcept
+{
+	if (c >= '0' && c <= '9')
+	{
+		return c - '0';
+	}
+	if (c >= 'a' && c <= 'f')
+	{
+		return c - 'a' + 10;
+	}
+	if (c >= 'A' && c <= 'F')
+	{
+		return c - 'A' + 10;
+	}
+	return -1;
+}
+
+bool parse_build_key(string_view text,
+					 ::fast_io::index_span<::std::uint_least8_t, 16> key) noexcept
+{
+	if (text.size() != 32)
+	{
+		return false;
+	}
+	for (::std::size_t i{}; i != 16; ++i)
+	{
+		int const hi{hex_digit(text[i * 2])};
+		int const lo{hex_digit(text[i * 2 + 1])};
+		if (hi < 0 || lo < 0)
+		{
+			return false;
+		}
+		key[i] = static_cast<::std::uint_least8_t>((hi << 4) | lo);
+	}
+	return true;
+}
 
 struct options
 {
@@ -62,6 +100,7 @@ struct options
 	string_view game_account{};
 	string_view locale{};
 	string_view token{};
+	string_view build_key{};
 	::std::uint_least32_t token_timeout{300};
 	int extra_index{};
 };
@@ -81,6 +120,8 @@ void usage(string_view program) throws
 		"  --cn-exe NAME       CN client binary (default: WowCN.exe)\n"
 		"  --global-on-cn      use the global client on CN (patches product type\n"
 		"                      and substitutes the CN world-auth build key)\n"
+		"  --build-key HEX     override the 16-byte CN build key (32 hex chars;\n"
+		"                      default: the x64 CN key)\n"
 		"  --dir PATH          client directory (default: current directory)\n"
 		"  --launcher-login    pass -launcherlogin\n"
 		"  --no-launcher-login do not pass -launcherlogin\n"
@@ -877,6 +918,7 @@ struct key_patch_state
 	thread_walk_type thread_next{};
 	open_thread_type open_thread{};
 	::std::uint_least32_t thread_access{};
+	::fast_io::array<::std::uint_least8_t, 16> china_key{};
 	volatile int stop{};
 	volatile unsigned long patched{};
 	volatile ::std::uint_least32_t stack_count{};
@@ -1028,7 +1070,7 @@ void patch_key_in_stack(key_patch_state &state, stack_range const &range) noexce
 			{
 				::std::size_t written{};
 				if (nt_write(state.process, reinterpret_cast<void *>(address + i),
-							 const_cast<::std::uint_least8_t *>(china_build_key.data()), key_size,
+							 state.china_key.data(), key_size,
 							 __builtin_addressof(written)) == 0 &&
 					written == key_size)
 				{
@@ -1085,81 +1127,340 @@ void patch_key_in_stack(key_patch_state &state, stack_range const &range) noexce
 //
 // `persist` keeps enforcing the value until the client exits, so a later reset
 // (reconnect, world connect) cannot silently put the global product back.
-void patch_cn_product(void *process, bool persist) throws
-{
-#if defined(_M_ARM64) || defined(__aarch64__)
-	::fast_io::io::perrln(
-		"wowlaunch: --global-on-cn is not implemented for ARM64 yet "
-		"(the product-type address is build/architecture specific).");
-	return;
-#else
-	constexpr ::std::uint_least64_t product_type_rva{0x6D51DE8ull};
-	constexpr ::std::uint_least32_t china_product{0x576F5743u}; // "WoWC"
+constexpr ::std::uint_least32_t global_product{0x00576F57u}; // "WoW\0"
+constexpr ::std::uint_least32_t china_product{0x576F5743u};  // "WoWC"
 
+struct target_section
+{
+	char name[9]{};
+	::std::uint_least32_t va{};
+	::std::uint_least32_t vsz{};
+	::std::uint_least32_t chars{};
+};
+
+bool read_target(void *process, ::std::uint_least64_t address, void *buffer,
+				 ::std::size_t size, ::std::size_t *got) noexcept
+{
+	::std::size_t n{};
+	if (::fast_io::win32::nt::NtReadVirtualMemory(
+			process, reinterpret_cast<void *>(static_cast<::std::uintptr_t>(address)),
+			buffer, size, __builtin_addressof(n)) != 0)
+	{
+		return false;
+	}
+	if (got != nullptr)
+	{
+		*got = n;
+	}
+	return true;
+}
+
+bool peb_image_base(void *process, ::std::uint_least64_t &base) noexcept
+{
 	::fast_io::win32::nt::process_basic_information pbi{};
 	::std::uint_least32_t returned{};
-	auto const status{::fast_io::win32::nt::NtQueryInformationProcess(
-		process,
-		::fast_io::win32::nt::process_information_class::ProcessBasicInformation,
-		__builtin_addressof(pbi), sizeof(pbi), __builtin_addressof(returned))};
-	if (status != 0)
+	if (::fast_io::win32::nt::NtQueryInformationProcess(
+			process, ::fast_io::win32::nt::process_information_class::ProcessBasicInformation,
+			__builtin_addressof(pbi), sizeof(pbi), __builtin_addressof(returned)) != 0)
 	{
-		::fast_io::io::perrln("wowlaunch: NtQueryInformationProcess failed, status=", status);
-		return;
+		return false;
 	}
+	::std::size_t got{};
+	return read_target(process,
+					   reinterpret_cast<::std::uintptr_t>(pbi.PebBaseAddress) + 0x10,
+					   __builtin_addressof(base), sizeof(base), __builtin_addressof(got)) &&
+		   got == sizeof(base);
+}
 
+struct module_entry_w
+{
+	::std::uint_least32_t dwSize{};
+	::std::uint_least32_t th32ModuleID{};
+	::std::uint_least32_t th32ProcessID{};
+	::std::uint_least32_t GlblcntUsage{};
+	::std::uint_least32_t ProccntUsage{};
+	void *modBaseAddr{};
+	::std::uint_least32_t modBaseSize{};
+	void *hModule{};
+	char16_t szModule[256]{};
+	char16_t szExePath[260]{};
+};
+
+bool toolhelp_module_base(::std::uint_least32_t pid, ::std::uint_least64_t &base) noexcept
+{
+	using create_snapshot_type = void *(*)(::std::uint_least32_t, ::std::uint_least32_t) noexcept;
+	using module_first_type = int (*)(void *, module_entry_w *) noexcept;
+	void *const kernel32{::fast_io::win32::GetModuleHandleW(u"kernel32.dll")};
+	auto const create_snapshot{reinterpret_cast<create_snapshot_type>(
+		::fast_io::win32::GetProcAddress(kernel32, "CreateToolhelp32Snapshot"))};
+	auto const module_first{reinterpret_cast<module_first_type>(
+		::fast_io::win32::GetProcAddress(kernel32, "Module32FirstW"))};
+	auto const module_next{reinterpret_cast<module_first_type>(
+		::fast_io::win32::GetProcAddress(kernel32, "Module32NextW"))};
+	if (create_snapshot == nullptr || module_first == nullptr || module_next == nullptr)
+	{
+		return false;
+	}
+	void *const snapshot{create_snapshot(0x00000008u | 0x00000010u, pid)};
+	if (snapshot == nullptr ||
+		snapshot == reinterpret_cast<void *>(static_cast<::std::uintptr_t>(-1)))
+	{
+		return false;
+	}
+	bool ok{};
+	module_entry_w entry{};
+	entry.dwSize = sizeof(entry);
+	if (module_first(snapshot, __builtin_addressof(entry)) != 0)
+	{
+		do
+		{
+			if (entry.th32ProcessID == pid && entry.modBaseAddr != nullptr)
+			{
+				base = reinterpret_cast<::std::uintptr_t>(entry.modBaseAddr);
+				ok = true;
+				break;
+			}
+		} while (module_next(snapshot, __builtin_addressof(entry)) != 0);
+	}
+	::fast_io::win32::CloseHandle(snapshot);
+	return ok;
+}
+
+bool target_image_base(void *process, ::std::uint_least32_t pid,
+					   ::std::uint_least64_t &base) noexcept
+{
+	if (peb_image_base(process, base))
+	{
+		return true;
+	}
+	return toolhelp_module_base(pid, base);
+}
+
+bool read_target_sections(void *process, ::std::uint_least64_t base,
+						  ::fast_io::array<target_section, 64> &sections,
+						  ::std::uint_least32_t &count) noexcept
+{
+	unsigned char dos[0x40]{};
+	::std::size_t got{};
+	if (!read_target(process, base, dos, sizeof(dos), __builtin_addressof(got)) ||
+		got < 0x40)
+	{
+		return false;
+	}
+	::std::uint_least32_t pe{};
+	__builtin_memcpy(&pe, dos + 0x3c, sizeof(pe));
+	unsigned char nt[0x108]{};
+	if (!read_target(process, base + pe, nt, sizeof(nt), __builtin_addressof(got)) ||
+		got < 0x108)
+	{
+		return false;
+	}
+	::std::uint_least16_t nsec{};
+	::std::uint_least16_t optsz{};
+	__builtin_memcpy(&nsec, nt + 6, sizeof(nsec));
+	__builtin_memcpy(&optsz, nt + 20, sizeof(optsz));
+	::std::uint_least64_t const table{base + pe + 24 + optsz};
+	count = nsec > 64 ? 64 : nsec;
+	for (::std::uint_least32_t i{}; i != count; ++i)
+	{
+		unsigned char raw[40]{};
+		if (!read_target(process, table + static_cast<::std::uint_least64_t>(i) * 40,
+						 raw, sizeof(raw), __builtin_addressof(got)))
+		{
+			count = i;
+			return i != 0;
+		}
+		target_section &sec{sections[i]};
+		__builtin_memcpy(sec.name, raw, 8);
+		__builtin_memcpy(&sec.vsz, raw + 8, sizeof(sec.vsz));
+		__builtin_memcpy(&sec.va, raw + 12, sizeof(sec.va));
+		__builtin_memcpy(&sec.chars, raw + 36, sizeof(sec.chars));
+	}
+	return true;
+}
+
+// The product-type 4CC lives in the client's writable .data.  Its RVA is
+// build/architecture specific, so instead of hardcoding the x64 RVA we read
+// the target's PE sections and scan .data for "WoW\0".  On the x64 client this
+// finds exactly one value, at the previously known RVA.  The same scan works
+// for native ARM64, where the address differs.
+void patch_cn_product(void *process, ::std::uint_least32_t pid, bool persist) throws
+{
 	::std::uint_least64_t image_base{};
-	::std::size_t transferred{};
-	if (::fast_io::win32::nt::NtReadVirtualMemory(
-			process, static_cast<char *>(pbi.PebBaseAddress) + 0x10,
-			__builtin_addressof(image_base), sizeof(image_base), __builtin_addressof(transferred)) != 0)
+	if (!target_image_base(process, pid, image_base))
 	{
-		::fast_io::io::perrln("wowlaunch: could not read the client image base");
+		::fast_io::io::perrln(
+			"wowlaunch: could not find the client image base; the product type was not patched");
 		return;
 	}
 
-	void *const address{reinterpret_cast<void *>(image_base + product_type_rva)};
-	::std::uint_least32_t value{china_product};
-	bool stable{};
+	::fast_io::array<target_section, 64> sections{};
+	::std::uint_least32_t section_count{};
+	if (!read_target_sections(process, image_base, sections, section_count))
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: could not read the client PE sections; the product type was not patched");
+		return;
+	}
+
+	bool has_data{};
+	bool has_writable{};
+	for (::std::uint_least32_t i{}; i != section_count; ++i)
+	{
+		if (__builtin_memcmp(sections[i].name, ".data", 6) == 0)
+		{
+			has_data = true;
+		}
+		if ((sections[i].chars & 0x80000000u) != 0)
+		{
+			has_writable = true;
+		}
+	}
+	if (!has_writable)
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: the client has no writable sections; the product type was not patched");
+		return;
+	}
+
+
+	constexpr ::std::size_t max_addresses{64};
+	constexpr ::std::size_t chunk{64 * 1024};
+	::fast_io::array<::std::uint_least64_t, max_addresses> addresses{};
+	::std::size_t address_count{};
+	bool saw_china{};
+	bool scan_all{};
+	bool announced{};
+
+	auto scan = [&]() noexcept {
+		::fast_io::array<unsigned char, chunk> buffer;
+		for (::std::uint_least32_t s{}; s != section_count; ++s)
+		{
+			target_section const &sec{sections[s]};
+			if ((sec.chars & 0x80000000u) == 0)
+			{
+				continue;
+			}
+			if (!scan_all && has_data && __builtin_memcmp(sec.name, ".data", 6) != 0)
+			{
+				continue;
+			}
+			::std::uint_least64_t const start{image_base + sec.va};
+			::std::size_t scanned{};
+			while (scanned < sec.vsz && address_count != max_addresses)
+			{
+				::std::size_t const want{
+					sec.vsz - scanned < chunk ? sec.vsz - scanned : chunk};
+				::std::size_t got{};
+				if (!read_target(process, start + scanned, buffer.data(), want,
+								 __builtin_addressof(got)) ||
+					got == 0)
+				{
+					scanned += 0x1000;
+					continue;
+				}
+				for (::std::size_t i{}; i + 4 <= got; ++i)
+				{
+					::std::uint_least32_t value{};
+					__builtin_memcpy(&value, buffer.data() + i, sizeof(value));
+					if (value == global_product)
+					{
+						::std::uint_least64_t const address{start + scanned + i};
+						bool duplicate{};
+						for (::std::size_t j{}; j != address_count; ++j)
+						{
+							if (addresses[j] == address)
+							{
+								duplicate = true;
+								break;
+							}
+						}
+						if (!duplicate && address_count != max_addresses)
+						{
+							addresses[address_count++] = address;
+						}
+					}
+					else if (value == china_product)
+					{
+						saw_china = true;
+					}
+				}
+				scanned += got >= 4 ? got - 3 : got;
+			}
+		}
+	};
+
 	int corrections{};
 	int iterations{};
 	for (;;)
 	{
-		::std::uint_least32_t current{};
-		stable = ::fast_io::win32::nt::NtReadVirtualMemory(
-					 process, address, __builtin_addressof(current), sizeof(current),
-					 __builtin_addressof(transferred)) == 0 &&
-				 current == china_product;
-		if (!stable)
+		if (address_count == 0 && iterations >= 500)
 		{
-			::fast_io::win32::nt::NtWriteVirtualMemory(
-				process, address, __builtin_addressof(value), sizeof(value),
-				__builtin_addressof(transferred));
-			++corrections;
+			scan_all = true;
+		}
+		if (address_count == 0 && (iterations % 100) == 0)
+		{
+			scan();
+			if (!announced && address_count != 0)
+			{
+				::fast_io::io::perrln(
+					"wowlaunch: CN product type located at ",
+					::fast_io::mnp::hex0x(addresses[0]), " (", address_count,
+					" candidate(s) in .data)");
+				announced = true;
+			}
+			if (!announced && address_count == 0 && saw_china)
+			{
+				::fast_io::io::println(
+					"wowlaunch: CN client already reports the WoWC product type; "
+					"no product-type patch is needed on this build");
+				announced = true;
+			}
+		}
+		::std::uint_least32_t value{china_product};
+		for (::std::size_t i{}; i != address_count; ++i)
+		{
+			::std::uint_least32_t current{};
+			::std::size_t got{};
+			::std::size_t written{};
+			if (!read_target(process, addresses[i], __builtin_addressof(current),
+							 sizeof(current), __builtin_addressof(got)) ||
+				current != china_product)
+			{
+				if (::fast_io::win32::nt::NtWriteVirtualMemory(
+						process, reinterpret_cast<void *>(
+									 static_cast<::std::uintptr_t>(addresses[i])),
+						__builtin_addressof(value), sizeof(value),
+						__builtin_addressof(written)) == 0 &&
+					written == sizeof(value))
+				{
+					++corrections;
+				}
+			}
 		}
 		::fast_io::win32::Sleep(10);
 		if (::fast_io::win32::WaitForSingleObject(process, 0) == 0)
 		{
 			break;
 		}
-		if (!persist && ++iterations >= 800)
+		++iterations;
+		if (!persist && iterations >= 800)
 		{
 			break;
 		}
 	}
-	if (stable)
+
+	if (address_count != 0)
 	{
 		::fast_io::io::println(
-			"wowlaunch: CN product type patched (global client on CN, build 12.1.7.71263, corrections ",
-			corrections, ")");
+			"wowlaunch: CN product type patched (", address_count,
+			" candidate(s), corrections ", corrections, ")");
 	}
 	else
 	{
 		::fast_io::io::println(
-			"wowlaunch: CN product type patch attempted (global client on CN, build 12.1.7.71263, corrections ",
-			corrections, ")");
+			"wowlaunch: CN product type not found (already WoWC or not initialized)");
 	}
-#endif
 }
 
 } // namespace
@@ -1226,6 +1527,15 @@ try
 		else if (arg == "--global-on-cn")
 		{
 			opt.global_on_cn = true;
+		}
+		else if (arg == "--build-key")
+		{
+			if (++i == argc)
+			{
+				::fast_io::io::perrln("missing value for --build-key");
+				return 2;
+			}
+			opt.build_key = string_view{::fast_io::mnp::os_c_str(argv[i])};
 		}
 		else if (arg == "--fetch-token")
 		{
@@ -1347,6 +1657,21 @@ try
 		return fetch_web_token(opt);
 	}
 
+	::fast_io::array<::std::uint_least8_t, 16> selected_china_key{};
+	for (::std::size_t i{}; i != selected_china_key.size(); ++i)
+	{
+		selected_china_key[i] = china_build_key[i];
+	}
+	if (!opt.build_key.is_empty() &&
+		!parse_build_key(opt.build_key,
+			::fast_io::index_span<::std::uint_least8_t, 16>{
+				::fast_io::index_unchecked, selected_china_key.data()}))
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: --build-key must be 32 hexadecimal characters");
+		return 2;
+	}
+
 	bool const token_present{registry_has_web_token(opt.product)};
 	if (!opt.launcher_login_set)
 	{
@@ -1389,7 +1714,7 @@ try
 	if (patch_product)
 	{
 		::fast_io::io::perrln(
-			"wowlaunch: --global-on-cn: starting the global client as WowCN.exe, "
+			"wowlaunch: --global-on-cn: starting the client on the CN path, "
 			"patching the product type and substituting the CN world-auth build key "
 			"on the auth thread. Keep the launcher running until the character "
 			"screen is reached.");
@@ -1459,6 +1784,7 @@ try
 	}
 
 	key_patch_state key_state{};
+	key_state.china_key = selected_china_key;
 	constexpr ::std::uint_least32_t key_workers{6};
 	::fast_io::array<::fast_io::win32_file, key_workers> key_threads{
 		::fast_io::win32_file{}, ::fast_io::win32_file{}, ::fast_io::win32_file{},
@@ -1505,7 +1831,7 @@ try
 	{
 		// The key scanner has to stay alive until the client exits, so the
 		// alias can only be removed after this returns.
-		patch_cn_product(pi.hProcess, true);
+		patch_cn_product(pi.hProcess, pi.dwProcessId, true);
 	}
 
 	key_state.stop = 1;
