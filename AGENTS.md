@@ -7,6 +7,14 @@ interactive console session.
 
 ## Current state
 
+- The WOA install has moved to **12.1.7.71319** (CN branch, build config
+  `b4ffa2b837987b0fd448e0fcf2c1174b`). The `.build.info` now lists
+  `Alternate Windows arm64 CN`, so the native ARM64 client may finally be the
+  official CN ARM64 build. Try launching it directly from Battle.net first.
+- The default build key in this repo is still the **71263** CN key. It is not
+  assumed to work on 71319. If the direct native client still fails with
+  `WOW51900243`, extract the 71319 key (or use `--build-key`) before blaming the
+  launcher.
 - Launcher source: `src/main.cc`.
 - Product type is found at runtime: read the target PE sections and scan the
   writable `.data` section for `WoW\0` (`0x00576F57`), then write `WoWC`
