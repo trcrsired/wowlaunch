@@ -1,6 +1,8 @@
 # build outputs
 wowlaunch.exe
 wowlaunch_arm64.exe
+wowtoken.exe
+wowtoken_arm64.exe
 tools/*.so
 tools/proofcalc
 tools/keyfind

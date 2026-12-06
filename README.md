@@ -79,7 +79,11 @@ packaging decision that the protocol does not require.
 
 1. Put `wowlaunch.exe` in your `_retail_` directory (or pass `--dir`).
 2. Make sure `Wow.exe` (the global client) is there.
-3. Run:
+3. Optional: run `wowtoken.exe` once to store a website login token without the
+   Battle.net app (see [`docs/WEB_TOKEN.md`](docs/WEB_TOKEN.md)). If you skip
+   this, `wowlaunch` will use an existing Battle.net token or show the in-game
+   login form.
+4. Run:
 
    ```bat
    wowlaunch.exe --region CN --global-on-cn
@@ -92,7 +96,7 @@ packaging decision that the protocol does not require.
    - substitutes the CN world-auth build key on the client's auth thread;
    - waits for the client to exit, then restores the original `WowCN.exe`.
 
-4. Keep the launcher running until you reach the character screen / world. The
+5. Keep the launcher running until you reach the character screen / world. The
    launcher must be alive to patch the auth thread and to restore files on exit.
 
 If the launcher is killed mid-run, the next `--global-on-cn` start detects the
@@ -130,12 +134,12 @@ So there are three ways to use it:
 - **Existing Battle.net session/token:** launch Battle.net once (or use the
   token it already left in the registry), close it, then run `wowlaunch`. The
   client authenticates with the stored token.
-- **Website token (no Battle.net app):** log in on the official CN Battle.net
-  web page with `externalChallenge=login&app=WoW`, copy the `CN-...` token from
-  the redirect, and store it in `WEB_TOKEN` with
-  [`tools/set_token.ps1`](tools/set_token.ps1). This is the same token the app
-  stores; no app or region switch is needed. Full steps:
-  [`docs/WEB_TOKEN.md`](docs/WEB_TOKEN.md).
+- **Website token (no Battle.net app):** run `wowtoken.exe`. It opens the
+  official CN login page (`externalChallenge=login&app=WoW`), waits for the
+  `CN-...` token on the clipboard, DPAPI-protects it exactly like Battle.net,
+  writes `WEB_TOKEN`/`REGION`, verifies the value, and clears the clipboard.
+  Full steps: [`docs/WEB_TOKEN.md`](docs/WEB_TOKEN.md). The manual
+  [`tools/set_token.ps1`](tools/set_token.ps1) is still available.
 - **In-game login:** run `wowlaunch --no-launcher-login` (or simply have no
   `WEB_TOKEN` in the registry) and type the account credentials into the
   client's own login form.
@@ -432,12 +436,15 @@ Or use `./build.sh` (see the script for the environment variables).
 
 ```text
 src/main.cc          launcher
+src/wowtoken.cc      standalone WEB_TOKEN helper (no Battle.net app)
 docs/PROTOCOL.md     world-auth protocol, keys, offsets, mechanism
 docs/WEB_TOKEN.md    get a token from the official web login, without the app
 docs/REPORTING.md    what to send Blizzard if an account is actioned
 docs/TOOLS.md        diagnostic tools and how they were used
 tools/               Wine-side probes, token helper, reference implementations
 ```
+
+Build outputs: `wowlaunch.exe`, `wowtoken.exe` (and the ARM64 variants).
 
 ## Diagnostics
 

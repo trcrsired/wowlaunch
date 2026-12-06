@@ -7,42 +7,101 @@ region switch are required.
 The token is a credential. Treat it like a password: do not share it, do not
 paste it into chat, and do not put it in a screenshot.
 
-## 1. Get the token from the official login page
+## Fast path: `wowtoken.exe`
 
-Open a **private/incognito** browser window to the CN login page:
+Build or download `wowtoken.exe` next to `wowlaunch.exe`, then run:
+
+```bat
+wowtoken.exe
+```
+
+It does the whole dance:
+
+1. opens the official CN login page in your default browser:
+
+   ```text
+   https://account.battlenet.com.cn/login/zh/?externalChallenge=login&app=WoW
+   ```
+
+2. waits for a valid `CN-<hex>-<accountid>` token to appear on the clipboard;
+3. protects it with Windows DPAPI (CurrentUser + Battle.net's entropy);
+4. writes `WEB_TOKEN` and `REGION` to
+   `HKCU\Software\Blizzard Entertainment\Battle.net\Launch Options\WoW`;
+5. reads the value back, decrypts it, and verifies it matches;
+6. clears the clipboard (the token was a credential).
+
+Then run:
+
+```bat
+wowlaunch.exe --region CN --global-on-cn
+```
+
+Useful options:
+
+```text
+--product NAME     WoW (default) or WoWC for Classic
+--region NAME      CN (default), US, EU, KR, TW
+--game-account N   set GAME_ACCOUNT (e.g. WoW2)
+--locale NAME      set LOCALE / LOCALE_AUDIO
+--token TOKEN      use TOKEN directly (avoid: shell history)
+--stdin            read the token from standard input
+--no-browser       do not open the login page
+--no-clipboard     do not poll the clipboard
+--timeout SECONDS  clipboard timeout (default 300)
+--print-url        print the login URL and exit
+--launch           start wowlaunch.exe --region NAME --global-on-cn
+```
+
+If you prefer not to use the clipboard, paste the token with `--stdin`:
+
+```bat
+wowtoken.exe --stdin
+```
+
+## What to do in the browser
+
+1. Open a **private/incognito** window (or let `wowtoken.exe` open it).
+2. Log in with your own CN Battle.net/NetEase account.
+3. After login the browser lands on an error or blank page. The address bar
+   contains a token in the form:
+
+   ```text
+   ST=CN-<hex>-<accountid>
+   ```
+
+   For example:
+
+   ```text
+   http://localhost:0/?ST=CN-0123456789abcdef0123456789abcdef-123456789&flowTrackingId=...
+   ```
+
+4. Copy only `CN-<hex>-<accountid>`. If you are using `wowtoken.exe`, just press
+   Ctrl+C after selecting the token; the tool detects it automatically.
+
+Notes:
+
+- The prefix matches the login host: `CN-` for `account.battlenet.com.cn`,
+  `US-`/`EU-`/`KR-`/`TW-` for the others.
+- The token is account-wide; the numeric part is the Battle.net account id.
+- Community reports say these tokens last about a year, but Blizzard can
+  invalidate them at any time. If it stops working, repeat the flow.
+
+## Manual path
+
+If you do not want to run `wowtoken.exe`, you can store the token yourself.
+
+### 1. Get the token
+
+Open the CN login page in a private window:
 
 ```text
 https://account.battlenet.com.cn/login/zh/?externalChallenge=login&app=WoW
 ```
 
-For Classic, use `app=WoWC` instead of `app=WoW`, and pass `-Product WoWC` to
-the script.
+For Classic, use `app=WoWC`. Log in and copy `CN-<hex>-<accountid>` from the
+`ST=...` redirect as described above.
 
-Log in with your own CN Battle.net/NetEase account. After the login completes,
-the browser will land on an error or blank page. The important part is the
-address bar: the URL contains a token in the form:
-
-```text
-ST=CN-<hex>-<accountid>
-```
-
-For example, the shape is:
-
-```text
-http://localhost:0/?ST=CN-0123456789abcdef0123456789abcdef-123456789&flowTrackingId=...
-```
-
-Copy only the token, i.e. `CN-<hex>-<accountid>`.
-
-Notes:
-
-- The token prefix matches the region of the login host (`CN-` for
-  `account.battlenet.com.cn`, `US-`/`EU-`/`KR-` for the other hosts).
-- The token is account-wide; the `accountid` in it is the Battle.net account id.
-- Community reports say these tokens last about a year, but Blizzard can
-  invalidate them at any time. If it stops working, repeat this step.
-
-## 2. Store it the way Battle.net stores it
+### 2. Store it the way Battle.net stores it
 
 Battle.net protects the token with Windows DPAPI (CurrentUser scope) using a
 fixed 16-byte entropy and writes the result to the `WEB_TOKEN` registry value.
@@ -64,13 +123,14 @@ HKCU\Software\Blizzard Entertainment\Battle.net\Launch Options\WoW
 Optional switches:
 
 ```powershell
-# choose the WoW sub-account and locale
 .\tools\set_token.ps1 -GameAccount WoW2 -Locale enUS
+# Classic:
+.\tools\set_token.ps1 -Product WoWC -GameAccount WoWC1
 ```
 
 The script does not send the token anywhere; it only uses it locally.
 
-## 3. Launch
+### 3. Launch
 
 ```bat
 wowlaunch.exe --region CN --global-on-cn
@@ -88,7 +148,7 @@ wowlaunch: region CN, exe WowCN.exe, launcher-login yes, token present, product-
 
 ## Manual PowerShell version
 
-If you prefer not to use the script:
+If you prefer not to use either helper:
 
 ```powershell
 $Token   = "CN-0123456789abcdef0123456789abcdef-123456789"  # paste your token
@@ -138,5 +198,6 @@ account credentials itself. The token method is only for automatic login.
 - Use a private browser window.
 - Do not share the token, its screenshot, or the redirect URL.
 - Do not commit it to a repository or paste it into an issue.
+- `wowtoken.exe` clears the clipboard after reading the token.
 - If the token leaks, log out of all sessions / change the account password and
   invalidate the token through the account site.
