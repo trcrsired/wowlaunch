@@ -92,6 +92,7 @@ struct options
 	bool dry_run{};
 	bool check{};
 	bool global_on_cn{};
+	bool force_patch{};
 	bool fetch_token{};
 	bool print_token_url{};
 	bool token_stdin{};
@@ -1659,6 +1660,10 @@ try
 		{
 			opt.global_on_cn = true;
 		}
+		else if (arg == "--force-patch")
+		{
+			opt.force_patch = true;
+		}
 		else if (arg == "--build-key")
 		{
 			if (++i == argc)
@@ -1923,7 +1928,7 @@ try
 	::fast_io::array<scan_worker_arg, key_workers> key_args{};
 	::fast_io::win32_file key_refresh{};
 	::fast_io::win32_file key_heap{};
-	if (patch_product)
+	if (patch_product || opt.force_patch)
 	{
 		key_state.process = pi.hProcess;
 		key_state.process_id = pi.dwProcessId;
@@ -1984,7 +1989,7 @@ try
 	{
 		::fast_io::win32::WaitForSingleObject(key_heap.native_handle(), 0xFFFFFFFFu);
 	}
-	if (patch_product && key_state.patched != 0)
+	if ((patch_product || opt.force_patch) && key_state.patched != 0)
 	{
 		::fast_io::io::println("wowlaunch: CN build key substituted on ",
 							   key_state.patched, " slot(s) (stacks and writable memory)");

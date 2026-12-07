@@ -559,3 +559,26 @@ client still selects its key before that patch lands. Making it *start* as
 which a debugger watchpoint would find but `cdb` could not run against this
 client (it stops immediately on an illegal instruction in
 `ntdll!NtWaitForWorkViaWorkerFactory+0x4` and sits at 0 CPU).
+
+### The substitution mechanism itself does not work on ARM64
+
+Proof: run the launcher on **US** with `--force-patch --build-key
+00000000000000000000000000000000`, i.e. overwrite every stack copy of the global
+key with zeros while the realm is one that accepts the client.  The login
+**succeeds**.  If the patched copies were the ones the proof hashes, the digest
+would be garbage and the realm would answer `ERROR_DENIED`.
+
+So on ARM64 the client takes the build key from something outside the writable
+memory we can reach (a register/immediate or a value derived at proof time).
+On x64 the same launcher trick works because the key really does sit in a
+patchable stack frame, which is why `proofcalc` could reproduce the captured
+digest there.
+
+Everything seen on CN follows from that:
+
+- ticket says `WoW` (no patch) -> no key for `Win/A64/WoW` -> `WOW51900243`;
+- ticket says `WoWC` (runtime `.data` patch) -> the server *has* that key but the
+  client still signs with its own key -> `WOW51900226`.
+
+`--force-patch` enables the stack and heap key scanners without the CN product
+patch, so the mechanism can be tested against a realm that accepts the client.
