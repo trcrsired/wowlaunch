@@ -286,11 +286,15 @@ global71319refresh  global71319runbook  global71319mem
 global71319rewrite  global71319full2    global71319cap6  global71319cap7
 ```
 
-End-to-end check: with `284b…` in `src/main.cc`, the rebuilt launcher on the
-global client captured a `CMSG_AUTH_SESSION` whose digest is the **CN** digest
-(`cn_match=1`), not the global one. That is the launcher's stack scanner finding
-the `284b…` slot and replacing it with `5fcc…` before the proof — the same
-substitution that was verified in-world for 71263.
+End-to-end check: with `284b…` in `src/main.cc`, the rebuilt launcher started the
+global client and `authdump` (preloaded into that client) examined the captured
+`CMSG_AUTH_SESSION`. Its `rewrite:` diagnostic computes the digest with both
+keys and reported `global_match=0 cn_match=1`: the packet the client actually
+sent carries the **CN** digest. That is the launcher's stack scanner finding the
+`284b…` slot and replacing it with `5fcc…` before the proof — the same
+substitution that was verified in-world for 71263. Note that the `rewrite:` line
+comes from `authdump`, not from `wowlaunch`; the launcher itself only reports
+the number of patched slots.
 
 On 12.1.7.71319 the launcher then reached the CN character list. The running
 process was the 80,754,896-byte global `WowCN.exe` (not the 104,280,784-byte
