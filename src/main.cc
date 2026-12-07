@@ -123,6 +123,9 @@ void usage(string_view program) throws
 		"                      and substitutes the CN world-auth build key)\n"
 		"  --build-key HEX     override the 16-byte CN build key (32 hex chars;\n"
 		"                      default: the x64 CN key)\n"
+		"  --product-word HEX  override the 4CC written by --global-on-cn\n"
+		"                      (default: 576F5743, \"WoWC\")\n"
+		"  --force-patch       run the world-auth key scanners on any region\n"
 		"  --dir PATH          client directory (default: current directory)\n"
 		"  --launcher-login    pass -launcherlogin\n"
 		"  --no-launcher-login do not pass -launcherlogin\n"
@@ -1262,6 +1265,10 @@ void patch_key_in_heap(key_patch_state &state) noexcept
 constexpr ::std::uint_least32_t global_product{0x00576F57u}; // "WoW\0"
 constexpr ::std::uint_least32_t china_product{0x576F5743u};  // "WoWC"
 
+// Overridable with --product so the byte order can be tested against a live
+// realm without rebuilding (43576F57 spells "WoWC" in memory byte order).
+::std::uint_least32_t product_patch_value{china_product};
+
 struct target_section
 {
 	char name[9]{};
@@ -1512,7 +1519,7 @@ void patch_cn_product(void *process, ::std::uint_least32_t pid, bool persist) th
 							addresses[address_count++] = address;
 						}
 					}
-					else if (value == china_product)
+					else if (value == product_patch_value)
 					{
 						saw_china = true;
 					}
@@ -1549,7 +1556,7 @@ void patch_cn_product(void *process, ::std::uint_least32_t pid, bool persist) th
 				announced = true;
 			}
 		}
-		::std::uint_least32_t value{china_product};
+		::std::uint_least32_t value{product_patch_value};
 		for (::std::size_t i{}; i != address_count; ++i)
 		{
 			::std::uint_least32_t current{};
@@ -1557,7 +1564,7 @@ void patch_cn_product(void *process, ::std::uint_least32_t pid, bool persist) th
 			::std::size_t written{};
 			if (!read_target(process, addresses[i], __builtin_addressof(current),
 							 sizeof(current), __builtin_addressof(got)) ||
-				current != china_product)
+				current != product_patch_value)
 			{
 				if (::fast_io::win32::nt::NtWriteVirtualMemory(
 						process, reinterpret_cast<void *>(
@@ -1663,6 +1670,32 @@ try
 		else if (arg == "--force-patch")
 		{
 			opt.force_patch = true;
+		}
+		else if (arg == "--product-word")
+		{
+			if (++i == argc)
+			{
+				::fast_io::io::perrln("missing value for --product-word");
+				return 2;
+			}
+			string_view const text{::fast_io::mnp::os_c_str(argv[i])};
+			if (text.size() != 8)
+			{
+				::fast_io::io::perrln("--product needs 8 hex digits, e.g. 43576F57");
+				return 2;
+			}
+			::std::uint_least32_t value{};
+			for (::std::size_t k{}; k != 8; ++k)
+			{
+				int const digit{hex_digit(text[k])};
+				if (digit < 0)
+				{
+					::fast_io::io::perrln("--product needs 8 hex digits");
+					return 2;
+				}
+				value = (value << 4) | static_cast<::std::uint_least32_t>(digit);
+			}
+			product_patch_value = value;
 		}
 		else if (arg == "--build-key")
 		{

@@ -492,7 +492,10 @@ values that are present in *two independent runs* (a process constant) and are
 not pointer shaped. The key showed up 51 and 43 times respectively; per-process
 noise did not. `tools/memfind` (80-byte `KeyData` + key shape scan) and
 `tools/anchorfind` (`AuthCheckSeed` or arbitrary 16-byte anchor with context)
-are the other two probes; the ARM64 client feeds SHA-512 in pieces, so the x64
+are the other two probes; `tools/keyscan` takes any hex needle of up to 64 bytes
+and, with `--loops N`, prints only addresses it has not seen before, so a value
+that appears at connection time can be caught and its allocation/offset/context
+printed. The ARM64 client feeds SHA-512 in pieces, so the x64
 `KeyData || key` adjacency does not exist there.
 
 Status on CN: the product 4CC patch is required (without it the world answers
@@ -582,3 +585,35 @@ Everything seen on CN follows from that:
 
 `--force-patch` enables the stack and heap key scanners without the CN product
 patch, so the mechanism can be tested against a realm that accepts the client.
+
+### What the client reports, and the verdict for native ARM64 on CN
+
+The realm-list `ClientInfo` is JSON; its field names sit in `.rdata` at
+`0x3c88c60`..`0x3c88d08`:
+
+```text
+0x3c88c60 platform      0x3c88c80 clientArch    0x3c88ca0 buildVariant
+0x3c88ca8 currentTime   0x3c88cf0 platformType  0x3c88d00 systemArch
+0x3c88cd8 systemPlatformType
+```
+
+so the variant in the join ticket (`platform`, `clientarch`, `type`) is chosen
+from what the client fills in there at realm-list time. The `x86_32/x86_64/
+arm32/arm64/WAsm_32` name table at `0x40e3e54` is *not* that input: patching it
+to `x86_64` leaves a US login working, and nothing about the CN reply changes.
+
+The CDN ships exactly one `Wow-ARM64.exe`, tagged CN/EU/KR/TW/US, and it reports
+product `WoW`; there is no CN `WowCN` ARM64 binary. So no shipped ARM64 binary
+carries a `Win/A64/WoWC` key, and none is published. Two readings of the
+`WOW51900226` reply to the `WoWC` patch remain, and both block a data-only fix:
+
+- the CN key list has a `Win/A64/WoWC` entry and the digest is wrong, because
+  the 16 bytes the client hashes are materialised at proof time and cannot be
+  substituted from outside (the `--force-patch --build-key 000...` US run
+  proves the substitution never reaches the digest);
+- the key list has no such entry and `226` is the generic rejection (a nonsense
+  product 4CC also yields `226`).
+
+In neither case can the launcher supply the missing input. Native ARM64 on CN is
+blocked on Blizzard shipping a CN ARM64 build (or a CN ARM64 auth key), not on
+anything this launcher can patch.
