@@ -22,3 +22,7 @@ tools/worldprobe
 *.ilk
 *.log
 .DS_Store
+
+tools/*.exe
+herbceptions.dll
+
