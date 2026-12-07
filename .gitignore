@@ -26,3 +26,8 @@ tools/worldprobe
 tools/*.exe
 herbceptions.dll
 
+# bridge runtime state (key, pid, logs, session id)
+tools/bridge/run/
+
+__pycache__/
+

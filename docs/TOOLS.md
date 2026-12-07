@@ -161,6 +161,22 @@ validate a digest from a capture.
 - `run_authdump.sh` — convenience wrapper.
 - `parallel_scan.sh` — parallel key scan.
 
+## `bridge/`
+
+Two-machine harness: the Linux x86_64 box is the leader and drives an OpenCode
+follower session on the Windows-on-ARM box, where the native ARM64 client and
+toolchain live. The Windows side owns the OpenCode credentials; the Linux side
+only gets a bridge key and an SSH tunnel.
+
+```sh
+python tools\bridge\install_linux.py   # Windows: start server, push client + skill
+wowbridge health                        # Linux: check the link
+wowbridge run "..."                     # Linux: delegate a task, wait for the reply
+```
+
+See [`../tools/bridge/README.md`](../tools/bridge/README.md) for the protocol,
+security model, and flags.
+
 ## Reproduction outline
 
 1. Capture a CN session with `authdump.so` + `gtls_pid.so`.
