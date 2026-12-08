@@ -504,14 +504,13 @@ printed. The ARM64 client feeds SHA-512 in pieces, so the x64
 
 Status on CN: the product 4CC patch is required (without it the world answers
 `WOW51900243`), and with it the world answers `WOW51900226` (`0x800000E2`) both
-with the client's own key and with the x64 CN key `5fcc3bc1...` substituted, at 64
-KiB and at 512 KiB scan windows. The substitution is early enough (in a captured
-corpus the substituted key appears at offset 143056, the auth string at
-4217456), so the remaining candidates are a heap copy the stack scan never
-reaches, or a CN-specific ARM64 key that this binary does not carry. Spoofing
-the reported architecture (`arm64` -> `x86_64` in the arch name table at
-`0x40e3e54`) makes the client report `Windows 11 (...) x86_64` but does not change
-the reply.
+with the client's own key and with the x64 CN key `5fcc3bc1...` substituted, at
+64 KiB and at 512 KiB scan windows. That is expected: the join ticket names
+`Win/A64/WoWC`, and the CN table has no such entry, so there is no key to sign
+against. The x64 key only validates a `Win/x86_64/WoWC` ticket, which the x64
+client obtains and the ARM64 client does not. Spoofing the display architecture
+(`arm64` -> `x86_64` in the arch name table at `0x40e3e54`) makes the client
+render `Windows 11 (...) x86_64` but does not change the join ticket.
 
 The launcher therefore matches **either** global key; `--build-key` still
 overrides the CN key it substitutes.
@@ -533,11 +532,14 @@ Measured on the native ARM64 client against CN:
 | configuration | reply |
 | --- | --- |
 | no patches | `WOW51900243` = no key for the variant |
-| product 4CC patched to `WoWC` | `WOW51900226` = key exists, digest wrong |
+| product 4CC patched to `WoWC` | `WOW51900226` = variant still `A64`, no CN entry |
 
-So the CN key table does have an entry for the variant our ticket names; the
-failure is that the client signs with a different key. That key cannot be
-replaced from outside the process:
+The CN auth-key table has **no `Win/A64/WoWC` entry at all**; the only CN entry
+is `Win/x86_64/WoWC` = `5fcc3bc1e9d94e70fd734df56b00f9ac`. The server selects the
+key from the join ticket's `(platform, clientarch, type)`, and the ARM64
+binary's ticket names `Win/A64/WoWC`, so the lookup has nothing to validate
+against. The launcher's stack substitution cannot fix that, and neither can any
+other key value:
 
 - the launcher rewrites 80 stack slots per login, and the substitution is in
   place long before the proof (in a captured corpus the CN key first appears at
@@ -607,20 +609,15 @@ arm32/arm64/WAsm_32` name table at `0x40e3e54` is *not* that input: patching it
 to `x86_64` leaves a US login working, and nothing about the CN reply changes.
 
 The CDN ships exactly one `Wow-ARM64.exe`, tagged CN/EU/KR/TW/US, and it reports
-product `WoW`; there is no CN `WowCN` ARM64 binary. So no shipped ARM64 binary
-carries a `Win/A64/WoWC` key, and none is published. Two readings of the
-`WOW51900226` reply to the `WoWC` patch remain, and both block a data-only fix:
+product `WoW`; there is no CN `WowCN` ARM64 binary. There is also no
+`Win/A64/WoWC` auth-key entry to find: the CN table only has
+`Win/x86_64/WoWC` (`5fcc3bc1...`). `WOW51900226` on the patched ARM64 ticket is
+therefore the unknown-variant rejection, not a wrong-key value.
 
-- the CN key list has a `Win/A64/WoWC` entry and the digest is wrong, because
-  the 16 bytes the client hashes are materialised at proof time and cannot be
-  substituted from outside (the `--force-patch --build-key 000...` US run
-  proves the substitution never reaches the digest);
-- the key list has no such entry and `226` is the generic rejection (a nonsense
-  product 4CC also yields `226`).
-
-In neither case can the launcher supply the missing input. Native ARM64 on CN is
-blocked on Blizzard shipping a CN ARM64 build (or a CN ARM64 auth key), not on
-anything this launcher can patch.
+The consequence is that native ARM64 can only work if its realm-list
+`ClientInfo` reports `clientArch` as `x86_64`, so the join ticket names
+`Win/x86_64/WoWC` and validates against `5fcc`. That is an identity/architecture
+change in the client's own request, not a key substitution.
 
 ### Wire-side digest rewrite with the client's own ticket (tested)
 
