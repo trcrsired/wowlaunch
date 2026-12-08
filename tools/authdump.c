@@ -156,6 +156,7 @@ static int  g_auth_count = 0;
 static int  g_auth_fd = -1;
 static int  g_recvlog = 0;
 static int  g_recv_count = 0;
+static int  g_send_count = 0;
 static int  g_scanvals = 0;
 static int  g_zerodigest = 0;
 static int  g_dosval_set = 0;
@@ -1124,6 +1125,12 @@ static ssize_t do_send(int fd, const void *buf, size_t len, int flags,
         dump_memory(n == 0 ? "" : "2");
     }
 
+    if (getenv("AUTHD_DROP_AUTH")) {
+        if (tmp) free(tmp);
+        fprintf(stderr, "authdump: dropped auth send (donor capture)\n");
+        return (ssize_t)len;
+    }
+
     ssize_t r = real(fd, sendbuf, len, flags);
 
     if (tmp) free(tmp);
@@ -1885,6 +1892,19 @@ static void init(void)
     r_read = dlsym(RTLD_NEXT, "read");
 }
 
+static void note_sendlog(int fd, const void *buf, size_t len)
+{
+    if (!g_recvlog || g_auth_fd < 0 || fd != g_auth_fd || len < 8) return;
+    if (g_send_count >= 64) return;
+    char nm[64];
+    snprintf(nm, sizeof nm, "send%d.bin", g_send_count);
+    save_file(nm, buf, len);
+    unsigned char const *b = (unsigned char const *)buf;
+    fprintf(stderr, "send %d fd %d len %zu first %02x %02x %02x %02x %02x %02x %02x %02x\n",
+            g_send_count, fd, len, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+    g_send_count++;
+}
+
 ssize_t send(int fd, const void *buf, size_t len, int flags)
 {
     if (!busy && is_sock(fd) && is_auth(buf, len)) {
@@ -1894,6 +1914,7 @@ ssize_t send(int fd, const void *buf, size_t len, int flags)
         busy = 0;
         return r;
     }
+    note_sendlog(fd, buf, len);
     return r_send(fd, buf, len, flags);
 }
 
@@ -1907,6 +1928,7 @@ ssize_t sendto(int fd, const void *buf, size_t len, int flags,
         busy = 0;
         return r;
     }
+    note_sendlog(fd, buf, len);
     return r_sendto(fd, buf, len, flags, addr, alen);
 }
 
@@ -1920,6 +1942,8 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
         busy = 0;
         return r;
     }
+    if (msg->msg_iovlen >= 1)
+        note_sendlog(fd, msg->msg_iov[0].iov_base, msg->msg_iov[0].iov_len);
     return r_sendmsg(fd, msg, flags);
 }
 
@@ -1932,6 +1956,7 @@ ssize_t write(int fd, const void *buf, size_t len)
         busy = 0;
         return r;
     }
+    note_sendlog(fd, buf, len);
     return r_write(fd, buf, len);
 }
 

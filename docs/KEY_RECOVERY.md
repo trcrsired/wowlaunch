@@ -621,3 +621,73 @@ carries a `Win/A64/WoWC` key, and none is published. Two readings of the
 In neither case can the launcher supply the missing input. Native ARM64 on CN is
 blocked on Blizzard shipping a CN ARM64 build (or a CN ARM64 auth key), not on
 anything this launcher can patch.
+
+### Wire-side digest rewrite with the client's own ticket (tested)
+
+Process-side key substitution never reaches the proof, but the proof can be
+replaced on the wire instead. `tools/wowrelay.cc` accepts the client's world
+socket, finds its `KeyData` by matching the `sessionKey` / `encryptionKey` slots
+those bytes derive (these depend only on `KeyData`, `localChallenge` and
+`serverChallenge`, never on the build key), recomputes the digest with the CN
+x64 key `5fcc3bc1...` and forwards it. The client keeps its own genuine
+`Win/A64/WoWC` join ticket; nothing is transplanted and only one session exists.
+
+Result on 71319, product 4CC patched to `WoWC`, one clean attempt:
+
+```text
+LAYOUT MATCH lc_copy=1 kd_rel=-553 sk_rel=-489 ek_rel=+64
+rewrite from client KeyData key=layout cn=d5bbee0b...
+s2c 24 0800...4700e2000080          -> 0x800000E2 (denied)
+```
+
+So the rejection is not a substitutable client-side key: given the correct
+`KeyData` and a digest the server can verify, `5fcc` is still refused. The CN
+`AuthKeys` entry for `Win/A64/WoWC` therefore uses a **different 16-byte key**
+than the x64 CN key. Combined with the earlier `WOW51900243` for
+`Win/A64/WoW`, this pins the failure to one missing value that no shipped
+binary contains.
+
+(A crash in the relay's non-donor log path — `names[-1]` when the fast
+`KeyData` layout matches — was fixed while producing this result; it had been
+killing the relay before the packet was forwarded.)
+
+### The session-transplant route and why it is a dead end
+
+The remaining idea is to take an accepted session from an x64 CN client. That
+requires two logins on the same account, and the CN world server allows exactly
+one world session per account:
+
+- a freshly joined x64 CN client's own ticket + `KeyData` replays successfully
+  only in a narrow window after join (measured: denied at 0 s and 11 s,
+  accepted at 22 s, then `0x800000E1`/`0x800000E2` afterwards);
+- the ARM64 client's own Battle.net join supersedes the donor session, so the
+  donor ticket is bound to a session that is no longer current and is refused;
+- both clients end up alternating between "logging in to game server" and
+  Reconnect/Log Out with no `WOWxxxxx` error, because they are kicking each
+  other off the single world session.
+
+Holding the ARM64 auth packet, capturing a donor at the right age and releasing
+the packet does not remove the structural race, and it means repeated failed
+auth bursts for one account. This is not a data-only fix and it is not
+recommended against a live account.
+
+### Working baseline: the global x64 client on CN
+
+The launcher's `--global-on-cn` path is verified end to end on 71319: the global
+x64 binary is started under the CN name, the portal is set to `CN`, the world
+product 4CC is patched to `WoWC`, and the CN key `5fcc3bc1...` is substituted
+on the auth thread. The world replies with the 89-byte success frame
+(`49 00`, size 73), the client signs with `5fcc` (the global `284b` candidate
+does not match), and character select is reached. This is configuration plus
+in-memory key selection, not a binary patch.
+
+### The one untested route
+
+If the client's realm-list `ClientInfo` reports `clientArch` as `x86_64` while
+running the ARM64 binary, the join ticket would name `Win/x86_64/WoWC`, whose CN
+key is the known `5fcc`, and the wire-side digest rewrite above would become
+verifiable. This is an identity/architecture spoof rather than a key
+substitution; it is untested, it may be rejected by the login service, and it
+carries the same ToS exposure as any third-party auth intermediary. It is
+recorded here as the only remaining path that does not require Blizzard to ship
+a CN ARM64 build or key.
