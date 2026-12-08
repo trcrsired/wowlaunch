@@ -93,6 +93,7 @@ struct options
 	bool check{};
 	bool global_on_cn{};
 	bool force_patch{};
+	bool spoof_x86_64{};
 	bool fetch_token{};
 	bool print_token_url{};
 	bool token_stdin{};
@@ -125,6 +126,8 @@ void usage(string_view program) throws
 		"                      default: the x64 CN key)\n"
 		"  --product-word HEX  override the 4CC written by --global-on-cn\n"
 		"                      (default: 576F5743, \"WoWC\")\n"
+		"  --spoof-x86-64      render x86_64 in the client's display arch name\n"
+		"                      (diagnostic; does not change the join ticket)\n"
 		"  --force-patch       run the world-auth key scanners on any region\n"
 		"  --dir PATH          client directory (default: current directory)\n"
 		"  --launcher-login    pass -launcherlogin\n"
@@ -1418,6 +1421,124 @@ bool read_target_sections(void *process, ::std::uint_least64_t base,
 	return true;
 }
 
+// The client keeps its architecture names in an array of 8-byte strings in the
+// read-only .rdata:
+//
+//   0x40e4c3c "x86_32"   0x40e4c44 "x86_64"   0x40e4c4c "arm32"
+//   0x40e4c54 "arm64"    0x40e4c5c ""         0x40e4c60 "WAsm_32"
+//
+// This table is the client's *display* architecture name (window title and
+// diagnostic banner), not the realm-list ClientInfo.  Rewriting the "arm64"
+// slot to "x86_64" makes the client render "Windows 11 (...) x86_64", but it
+// does not change clientArch/systemArch in the join ticket: the join-ticket
+// variant stays "Win/A64/WoWC" and the CN world still answers WOW51900226.
+// See docs/KEY_RECOVERY.md; the flag is kept as a diagnostic only.
+constexpr ::std::uint_least64_t arch_slot_arm64_rva{0x40e4c54};
+
+bool patch_arch_slot(void *process, ::std::uint_least32_t pid) throws
+{
+	using nt_protect_type = ::std::uint_least32_t (*)(
+		void *, void **, ::std::size_t *, ::std::uint_least32_t,
+		::std::uint_least32_t *) noexcept;
+	::std::uint_least64_t image_base{};
+	if (!target_image_base(process, pid, image_base))
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: could not find the client image base; the arch slot was "
+			"not patched");
+		return false;
+	}
+	::std::uint_least64_t const address{image_base + arch_slot_arm64_rva};
+	unsigned char current[8]{};
+	::std::size_t got{};
+	if (!read_target(process, address, current, sizeof(current),
+					 __builtin_addressof(got)) ||
+		got != sizeof(current))
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: could not read the arch slot; nothing was patched");
+		return false;
+	}
+	if (__builtin_memcmp(current, "x86_64", 6) == 0)
+	{
+		::fast_io::io::println(
+			"wowlaunch: the client already reports x86_64; no arch patch needed");
+		return true;
+	}
+	if (__builtin_memcmp(current, "arm64", 5) != 0)
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: unexpected arch slot value; nothing was patched");
+		return false;
+	}
+
+	void *const ntdll{::fast_io::win32::GetModuleHandleW(u"ntdll.dll")};
+	nt_protect_type protect{};
+	if (ntdll != nullptr)
+	{
+		protect = reinterpret_cast<nt_protect_type>(
+			::fast_io::win32::GetProcAddress(ntdll, "NtProtectVirtualMemory"));
+	}
+	if (protect == nullptr)
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: NtProtectVirtualMemory unavailable; the arch slot was not "
+			"patched");
+		return false;
+	}
+
+	void *region{reinterpret_cast<void *>(
+		static_cast<::std::uintptr_t>(address))};
+	::std::size_t region_size{sizeof(current)};
+	::std::uint_least32_t old_protect{};
+	if (protect(process, __builtin_addressof(region),
+				__builtin_addressof(region_size), 0x04u /* PAGE_READWRITE */,
+				__builtin_addressof(old_protect)) != 0)
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: could not make the arch slot writable; nothing was "
+			"patched");
+		return false;
+	}
+
+	constexpr ::fast_io::array<unsigned char, 8> x86_64_name{
+		'x', '8', '6', '_', '6', '4', 0, 0};
+	::std::size_t written{};
+	bool const ok{
+		::fast_io::win32::nt::NtWriteVirtualMemory(
+			process, reinterpret_cast<void *>(static_cast<::std::uintptr_t>(
+						 address)),
+			const_cast<unsigned char *>(x86_64_name.data()),
+			x86_64_name.size(), __builtin_addressof(written)) == 0 &&
+		written == x86_64_name.size()};
+
+	::std::uint_least32_t restored{};
+	protect(process, __builtin_addressof(region),
+			__builtin_addressof(region_size), old_protect,
+			__builtin_addressof(restored));
+
+	unsigned char check[8]{};
+	::std::size_t check_got{};
+	bool const verified{
+		read_target(process, address, check, sizeof(check),
+					__builtin_addressof(check_got)) &&
+		check_got == sizeof(check) &&
+		__builtin_memcmp(check, "x86_64", 6) == 0};
+	if (ok && verified)
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: client arch slot rewritten to x86_64 (",
+			::fast_io::mnp::hex0x(address), ", readback ok)");
+	}
+	else
+	{
+		::fast_io::io::perrln(
+			"wowlaunch: arch slot write failed (wrote=", ok,
+			" readback=", verified, ")");
+	}
+	return ok && verified;
+}
+
 // The product-type 4CC lives in the client's writable .data.  Its RVA is
 // build/architecture specific, so instead of hardcoding the x64 RVA we read
 // the target's PE sections and scan .data for "WoW\0".  On the x64 client this
@@ -1670,6 +1791,10 @@ try
 		else if (arg == "--force-patch")
 		{
 			opt.force_patch = true;
+		}
+		else if (arg == "--spoof-x86-64")
+		{
+			opt.spoof_x86_64 = true;
 		}
 		else if (arg == "--product-word")
 		{
@@ -1997,6 +2122,11 @@ try
 			key_heap = ::fast_io::win32_file{::fast_io::win32::CreateThread(
 				nullptr, 0, heap_worker_thread, __builtin_addressof(key_state), 0, nullptr)};
 		}
+	}
+
+	if (opt.spoof_x86_64)
+	{
+		patch_arch_slot(pi.hProcess, pi.dwProcessId);
 	}
 
 	if (patch_product)

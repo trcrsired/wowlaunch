@@ -681,13 +681,46 @@ on the auth thread. The world replies with the 89-byte success frame
 does not match), and character select is reached. This is configuration plus
 in-memory key selection, not a binary patch.
 
-### The one untested route
+### The arch-spoof route (attempted)
 
-If the client's realm-list `ClientInfo` reports `clientArch` as `x86_64` while
-running the ARM64 binary, the join ticket would name `Win/x86_64/WoWC`, whose CN
-key is the known `5fcc`, and the wire-side digest rewrite above would become
-verifiable. This is an identity/architecture spoof rather than a key
-substitution; it is untested, it may be rejected by the login service, and it
-carries the same ToS exposure as any third-party auth intermediary. It is
-recorded here as the only remaining path that does not require Blizzard to ship
-a CN ARM64 build or key.
+If the realm-list `ClientInfo` reports `clientArch` as `x86_64` while running the
+ARM64 binary, the join ticket would name `Win/x86_64/WoWC`, whose CN key is the
+known `5fcc`, and the wire-side digest rewrite above would become verifiable.
+This was the last route that does not require Blizzard to ship a CN ARM64 build
+or key, so it was implemented and tested. Three independent attempts all left
+the reply at `WOW51900226`:
+
+1. **Arch display table.** The launcher's `--spoof-x86-64` rewrites the
+   `arm64` slot in the arch name table (file offset `0x40e3e54`, memory RVA
+   `0x40e4c54`) to `x86_64`. The client then renders
+   `Windows 11 (...) x86_64`, but the world reply does not change. The slot is
+   only the display/title string; no code in the image references it via
+   `ADRP`/`ADR`/`movz`, and no pointer to it exists in `.data`.
+
+2. **WinHTTP request hook.** The realm-list `ClientInfo` is JSON, so an injected
+   ARM64 DLL (`wowarchhook.dll`) inline-hooked `WinHttpSendRequest` and
+   `WinHttpWriteData` to rewrite `"clientArch":"arm64"` to `x86_64` and to log
+   the body. `WINHTTP.dll` is loaded in the client, but neither hook ever fires:
+   the Battle.net request does not go through WinHTTP, so this is not the path.
+
+3. **System-architecture APIs.** The same DLL hooked `GetSystemInfo`,
+   `GetNativeSystemInfo` and `IsWow64Process2` in `kernelbase.dll`, reporting
+   `PROCESSOR_ARCHITECTURE_AMD64` / `IMAGE_FILE_MACHINE_AMD64`. `GetSystemInfo`
+   is called by the client, but the join-ticket variant and the world reply do
+   not change. The `clientArch` value is therefore not derived from these APIs
+   (it is produced inside the packed/decrypted client code).
+
+Also confirmed while testing: the ARM64 build's real stack key is `a300`
+(twelve decoded copies are visible on the auth threads), the launcher replaces
+them with `5fcc`, and the client's own digest still does not match
+`HMAC(SHA512(KeyData||5fcc), lc||sc||AuthCheckSeed)` — i.e. the ARM64 proof is
+not the x64 formula over a patchable key, consistent with the
+`--force-patch --build-key 000...` US result above.
+
+The remaining implementation would have to modify the plaintext `ClientInfo`
+inside the client's own TLS request (the client uses its own BoringSSL stack,
+not WinHTTP) or the packed JSON builder itself. That is code interception inside
+a protected binary rather than data configuration, and it carries the same ToS
+exposure as any third-party auth intermediary. It is recorded here as the only
+remaining path; the launcher cannot do it with the data-only tools in this
+repository.
